@@ -1,0 +1,6 @@
+{
+  "name": "LexRead",
+  "description": "Offline-first, ad-free e-book reader for EPUB, Markdown, and PDF with tap-to-define Groq vocabulary builder and spaced active recall.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
