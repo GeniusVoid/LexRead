@@ -32,6 +32,13 @@ enum class PdfViewMode {
     ORIGINAL
 }
 
+data class ScrollRequest(
+    val chapterIndex: Int,
+    val blockIndex: Int,
+    val scrollOffset: Int = 0,
+    val requestId: Long = System.nanoTime()
+)
+
 sealed interface LookupSheetState {
     data object Hidden : LookupSheetState
     data class Loading(
@@ -62,10 +69,13 @@ data class ReaderUiState(
     val currentChapterIndex: Int = 0,
     val initialScrollIndex: Int = 0,
     val initialScrollOffset: Int = 0,
+    val scrollRequest: ScrollRequest? = null,
     val progressPercent: Int = 0,
     val pdfViewMode: PdfViewMode = PdfViewMode.REFLOW,
     val chromeVisible: Boolean = true,
     val showAppearanceSheet: Boolean = false,
+    val showContentsSheet: Boolean = false,
+    val contentsInitialTab: ContentsTab = ContentsTab.CHAPTERS,
     val lookupState: LookupSheetState = LookupSheetState.Hidden,
     val fontMessage: String? = null
 )
@@ -113,16 +123,29 @@ class ReaderViewModel(
             parsedResult.onSuccess { parsed ->
                 val maxIdx = (parsed.chapters.size - 1).coerceAtLeast(0)
                 val restoredChapter = entity.lastChapterIndex.coerceIn(0, maxIdx)
+                val chapterBlocks = parsed.chapters.getOrNull(restoredChapter)?.blocks?.size ?: 1
+                val safeBlock = entity.lastPageIndex.coerceIn(0, (chapterBlocks - 1).coerceAtLeast(0))
+                val updatedProgress = calculateProgress(restoredChapter, parsed.chapters.size, safeBlock, chapterBlocks)
+
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        book = entity,
+                        book = entity.copy(chapterCount = parsed.chapters.size),
                         parsedBook = parsed,
                         currentChapterIndex = restoredChapter,
-                        initialScrollIndex = entity.lastPageIndex.coerceAtLeast(0),
+                        initialScrollIndex = safeBlock,
                         initialScrollOffset = entity.lastScrollOffset.coerceAtLeast(0),
-                        progressPercent = entity.progressPercent
+                        scrollRequest = ScrollRequest(
+                            chapterIndex = restoredChapter,
+                            blockIndex = safeBlock,
+                            scrollOffset = entity.lastScrollOffset.coerceAtLeast(0)
+                        ),
+                        progressPercent = updatedProgress
                     )
+                }
+                // Sync updated chapter count if EPUB parser discovered more chapters
+                if (parsed.chapters.size != entity.chapterCount) {
+                    persistPosition(restoredChapter, safeBlock, entity.lastScrollOffset.coerceAtLeast(0), updatedProgress)
                 }
             }.onFailure { err ->
                 _uiState.update {
@@ -147,30 +170,50 @@ class ReaderViewModel(
         }
     }
 
-    fun goToChapter(index: Int) {
+    fun openContentsSheet(tab: ContentsTab = ContentsTab.CHAPTERS) {
+        _uiState.update { it.copy(showContentsSheet = true, contentsInitialTab = tab) }
+    }
+
+    fun closeContentsSheet() {
+        _uiState.update { it.copy(showContentsSheet = false) }
+    }
+
+    fun goToChapter(index: Int, blockIndex: Int = 0) {
         val parsed = _uiState.value.parsedBook ?: return
         val maxIdx = (parsed.chapters.size - 1).coerceAtLeast(0)
-        val safeIdx = index.coerceIn(0, maxIdx)
-        val progress = calculateProgress(safeIdx, parsed.chapters.size, 0, 1)
+        val safeChapter = index.coerceIn(0, maxIdx)
+        val totalBlocks = parsed.chapters.getOrNull(safeChapter)?.blocks?.size ?: 1
+        val safeBlock = blockIndex.coerceIn(0, (totalBlocks - 1).coerceAtLeast(0))
+        val progress = calculateProgress(safeChapter, parsed.chapters.size, safeBlock, totalBlocks)
         _uiState.update {
             it.copy(
-                currentChapterIndex = safeIdx,
-                initialScrollIndex = 0,
+                currentChapterIndex = safeChapter,
+                initialScrollIndex = safeBlock,
                 initialScrollOffset = 0,
+                scrollRequest = ScrollRequest(chapterIndex = safeChapter, blockIndex = safeBlock, scrollOffset = 0),
                 progressPercent = progress
             )
         }
-        persistPosition(safeIdx, 0, 0, progress)
+        persistPosition(safeChapter, safeBlock, 0, progress)
+    }
+
+    fun consumeScrollRequest(requestId: Long) {
+        _uiState.update { state ->
+            if (state.scrollRequest?.requestId == requestId) {
+                state.copy(scrollRequest = null)
+            } else state
+        }
     }
 
     fun updateScrollPosition(firstVisibleItemIndex: Int, scrollOffset: Int, totalItemsInChapter: Int) {
         val parsed = _uiState.value.parsedBook ?: return
         val chapterIdx = _uiState.value.currentChapterIndex
-        val progress = calculateProgress(chapterIdx, parsed.chapters.size, firstVisibleItemIndex, totalItemsInChapter)
+        val safeItem = firstVisibleItemIndex.coerceIn(0, (totalItemsInChapter - 1).coerceAtLeast(0))
+        val progress = calculateProgress(chapterIdx, parsed.chapters.size, safeItem, totalItemsInChapter)
         if (progress != _uiState.value.progressPercent) {
             _uiState.update { it.copy(progressPercent = progress) }
         }
-        persistPosition(chapterIdx, firstVisibleItemIndex, scrollOffset, progress)
+        persistPosition(chapterIdx, safeItem, scrollOffset, progress)
     }
 
     private fun calculateProgress(
@@ -199,7 +242,7 @@ class ReaderViewModel(
         }
     }
 
-    fun onWordTapped(context: TappedWordContext) {
+    fun onWordHeldForLookup(context: TappedWordContext) {
         lookupJob?.cancel()
         lookupJob = viewModelScope.launch {
             val cached = vocabRepository.findLocalDefinition(context.normalizedWord)

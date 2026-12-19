@@ -177,7 +177,8 @@ object MarkdownParser {
         return ParsedBook(
             title = inferredTitle,
             author = "",
-            chapters = chapters
+            chapters = chapters,
+            headings = buildHeadingsIndex(chapters)
         )
     }
 

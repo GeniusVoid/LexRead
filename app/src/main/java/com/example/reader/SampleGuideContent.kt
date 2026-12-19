@@ -10,7 +10,7 @@ object SampleGuideContent {
 
 Reading becomes an act of **serendipity** when every unfamiliar word opens a quiet doorway instead of breaking your rhythm. LexRead is a *private, offline-first, ad-free* e-book reader built for deep focus.
 
-> Tap any word on this page to inspect its contextual definition. Your **Vocabulary Vault** checks local storage first before making a single network request.
+> Press and hold any word on this page for **1 second** to inspect its contextual definition. A quick tap anywhere toggles the toolbars and Contents navigator.
 
 ## How This Reader Works
 
@@ -20,9 +20,9 @@ Reading becomes an act of **serendipity** when every unfamiliar word opens a qui
 
 ---
 
-## Try Tapping Rich Vocabulary
+## Try Holding Rich Vocabulary
 
-Read the short passage below and tap words like **ephemeral**, **palimpsest**, **mellifluous**, or **perspicacious** to try instant lookup:
+Read the short passage below and press & hold words like **ephemeral**, **palimpsest**, **mellifluous**, or **perspicacious** for 1 full second to try instant lookup:
 
 The city after midnight felt like a *luminous* **palimpsest**, each wet cobblestone reflecting layers of earlier decades. From a half-open café window drifted a **mellifluous** cello refrain, *ephemeral* yet oddly permanent in the quiet air.
 

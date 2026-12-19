@@ -13,6 +13,7 @@ object PdfParser {
 
     fun parseFile(file: File, fallbackTitle: String): ParsedBook {
         val chapters = mutableListOf<ReaderChapter>()
+        var tocItems: List<ReaderTocItem> = emptyList()
         var docTitle = fallbackTitle
         var docAuthor = ""
 
@@ -47,6 +48,38 @@ object PdfParser {
                     )
                 )
             }
+
+            runCatching {
+                val outline = document.documentCatalog?.documentOutline ?: return@runCatching
+                val list = mutableListOf<ReaderTocItem>()
+                fun walk(
+                    parent: com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode,
+                    depth: Int
+                ) {
+                    var node = parent.firstChild
+                    var guard = 0
+                    while (node != null && guard < 400) {
+                        val title = node.title?.trim().orEmpty()
+                        val destPage = runCatching { node.findDestinationPage(document) }.getOrNull()
+                        val pageIdx = if (destPage != null) document.pages.indexOf(destPage) else -1
+                        if (title.isNotBlank() && pageIdx in 0 until chapters.size) {
+                            list.add(
+                                ReaderTocItem(
+                                    title = title,
+                                    chapterIndex = pageIdx,
+                                    blockIndex = 0,
+                                    depth = depth.coerceIn(0, 3)
+                                )
+                            )
+                        }
+                        if (node.hasChildren()) walk(node, depth + 1)
+                        node = node.nextSibling
+                        guard++
+                    }
+                }
+                walk(outline, 0)
+                tocItems = list
+            }
         }
 
         if (chapters.isEmpty()) {
@@ -67,7 +100,9 @@ object PdfParser {
         return ParsedBook(
             title = docTitle,
             author = docAuthor,
-            chapters = chapters
+            chapters = chapters,
+            toc = tocItems,
+            headings = buildHeadingsIndex(chapters)
         )
     }
 

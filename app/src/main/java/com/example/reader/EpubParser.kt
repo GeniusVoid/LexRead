@@ -6,6 +6,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.em
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
@@ -19,6 +20,21 @@ import java.net.URLDecoder
 import java.util.zip.ZipInputStream
 
 object EpubParser {
+
+    private data class RawTocEntry(
+        val label: String,
+        val resolvedPath: String,
+        val fragment: String,
+        val depth: Int
+    )
+
+    private data class ExtractedChapterData(
+        val path: String,
+        val fallbackTitle: String,
+        val blocks: List<ReaderBlock>,
+        val anchorMap: Map<String, Int>,
+        val headingSplitIndices: List<Pair<Int, String>>
+    )
 
     fun parseFile(file: File, fallbackTitle: String): ParsedBook {
         val entries = mutableMapOf<String, ByteArray>()
@@ -35,8 +51,7 @@ object EpubParser {
                         val chunk = ByteArray(8192)
                         var total = 0
                         var read = zis.read(chunk)
-                        // Guard against malformed huge entries
-                        while (read != -1 && total < 6 * 1024 * 1024) {
+                        while (read != -1 && total < 10 * 1024 * 1024) {
                             buffer.write(chunk, 0, read)
                             total += read
                             read = zis.read(chunk)
@@ -50,11 +65,12 @@ object EpubParser {
         }
 
         val containerBytes = findEntry(entries, "META-INF/container.xml")
-            ?: throw IllegalStateException("Invalid EPUB: missing META-INF/container.xml")
-
-        val containerDoc = Jsoup.parse(String(containerBytes, Charsets.UTF_8), "", Parser.xmlParser())
-        val opfPathRaw = containerDoc.selectFirst("rootfile")?.attr("full-path")
-            ?: entries.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+        val opfPathRaw = containerBytes?.let { bytes ->
+            val containerDoc = Jsoup.parse(String(bytes, Charsets.UTF_8), "", Parser.xmlParser())
+            elementsByLocalName(containerDoc, "rootfile")
+                .firstOrNull { it.attr("full-path").isNotBlank() }
+                ?.attr("full-path")
+        } ?: entries.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
             ?: throw IllegalStateException("Invalid EPUB: missing OPF package file")
 
         val opfPath = normalizeZipPath(opfPathRaw)
@@ -63,68 +79,200 @@ object EpubParser {
             ?: throw IllegalStateException("Invalid EPUB: unable to read $opfPath")
 
         val opfDoc = Jsoup.parse(String(opfBytes, Charsets.UTF_8), "", Parser.xmlParser())
-        val bookTitle = opfDoc.selectFirst("dc\\:title, title")?.text()?.trim().orEmpty()
-            .ifBlank { fallbackTitle }
-        val author = opfDoc.selectFirst("dc\\:creator, creator")?.text()?.trim().orEmpty()
 
-        // Manifest map: id -> normalized zip path
+        val bookTitle = elementsByLocalName(opfDoc, "title")
+            .firstOrNull()?.text()?.trim().orEmpty()
+            .ifBlank { fallbackTitle }
+        val author = elementsByLocalName(opfDoc, "creator")
+            .firstOrNull()?.text()?.trim().orEmpty()
+
+        // Namespace-agnostic manifest extraction
         val manifest = mutableMapOf<String, String>()
         var ncxPath: String? = null
-        opfDoc.select("manifest > item").forEach { item ->
-            val id = item.attr("id")
-            val href = decodePath(item.attr("href"))
+        var navPath: String? = null
+
+        elementsByLocalName(opfDoc, "item").forEach { item ->
+            val id = item.attr("id").trim()
+            val hrefRaw = item.attr("href").trim()
             val mediaType = item.attr("media-type").lowercase()
-            val resolved = resolveRelative(opfDir, href)
-            if (id.isNotBlank() && href.isNotBlank()) {
-                manifest[id] = resolved
-            }
-            if (mediaType.contains("dtbncx") || resolved.endsWith(".ncx", ignoreCase = true)) {
-                ncxPath = resolved
+            val properties = item.attr("properties").lowercase()
+            if (hrefRaw.isNotBlank()) {
+                val resolved = resolveRelative(opfDir, decodePath(hrefRaw.substringBefore('#')))
+                if (id.isNotBlank()) manifest[id] = resolved
+                if (mediaType.contains("dtbncx") || resolved.endsWith(".ncx", ignoreCase = true)) {
+                    ncxPath = resolved
+                }
+                if (properties.split(Regex("\\s+")).contains("nav") ||
+                    resolved.substringAfterLast('/').equals("nav.xhtml", ignoreCase = true)
+                ) {
+                    navPath = resolved
+                }
             }
         }
 
-        val tocTitles = parseNcxTitles(entries, ncxPath)
-
-        // Spine order
-        val spinePaths = opfDoc.select("spine > itemref").mapNotNull { ref ->
-            val idref = ref.attr("idref")
-            manifest[idref]
+        // Fallback search if manifest omitted nav/ncx properties
+        if (ncxPath == null) {
+            ncxPath = entries.keys.firstOrNull { it.endsWith(".ncx", ignoreCase = true) }
+        }
+        if (navPath == null) {
+            navPath = entries.keys.firstOrNull {
+                val name = it.substringAfterLast('/').lowercase()
+                name == "nav.xhtml" || name == "nav.html" || name == "toc.xhtml"
+            }
         }
 
-        val fallbackPaths = if (spinePaths.isNotEmpty()) spinePaths else {
+        // Spine order (namespace-agnostic)
+        val spinePaths = elementsByLocalName(opfDoc, "itemref").mapNotNull { ref ->
+            val idref = ref.attr("idref").trim()
+            val linear = ref.attr("linear").lowercase()
+            if (linear == "no") null else manifest[idref]
+        }.distinct()
+
+        // Include non-linear readable pages only if spine is empty
+        val orderedPaths = if (spinePaths.isNotEmpty()) {
+            spinePaths
+        } else {
             entries.keys.filter {
                 val lower = it.lowercase()
-                lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")
+                (lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")) &&
+                    it != navPath
             }.sorted()
         }
 
-        val chapters = mutableListOf<ReaderChapter>()
-        var chapterCounter = 0
+        // Parse BOTH EPUB3 nav.xhtml and EPUB2 toc.ncx for rich chapter/heading titles
+        val rawTocEntries = buildList {
+            addAll(parseNavXhtml(entries, navPath))
+            if (isEmpty()) {
+                addAll(parseNcxToc(entries, ncxPath))
+            }
+        }
 
-        for (path in fallbackPaths) {
+        val tocTitleByPath = mutableMapOf<String, String>()
+        val tocTitleByFile = mutableMapOf<String, String>()
+        rawTocEntries.forEach { entry ->
+            if (entry.label.isNotBlank()) {
+                tocTitleByPath.putIfAbsent(entry.resolvedPath, entry.label)
+                tocTitleByFile.putIfAbsent(entry.resolvedPath.substringAfterLast('/'), entry.label)
+            }
+        }
+
+        // Extract raw chapter blocks + anchor ID maps
+        val extractedList = mutableListOf<ExtractedChapterData>()
+        for (path in orderedPaths) {
             val bytes = findEntry(entries, path) ?: continue
             val html = String(bytes, Charsets.UTF_8)
             val doc = Jsoup.parse(html)
             val body = doc.body() ?: continue
-            val blocks = extractBlocks(body)
-            if (blocks.isEmpty()) continue
+            val result = extractBlocksWithAnchors(body)
+            if (result.blocks.isEmpty()) continue
 
             val fileName = path.substringAfterLast('/')
-            val headingTitle = blocks.firstOrNull { it is ReaderBlock.Heading }
-                ?.let { (it as ReaderBlock.Heading).plainText }
+            val firstHeading = result.blocks.firstOrNull { it is ReaderBlock.Heading }
+                ?.let { (it as ReaderBlock.Heading).plainText.trim() }
                 ?.takeIf { it.isNotBlank() }
-            val ncxTitle = tocTitles[path] ?: tocTitles[fileName]
-            val docTitle = doc.title().takeIf { it.isNotBlank() && !it.equals("Document", true) }
-            val title = ncxTitle ?: headingTitle ?: docTitle ?: "Chapter ${chapterCounter + 1}"
+            val tocLabel = tocTitleByPath[path] ?: tocTitleByFile[fileName]
+            val docTitle = doc.title().trim().takeIf {
+                it.isNotBlank() && !it.equals("Document", true) && !it.equals("Untitled", true)
+            }
 
-            chapters.add(
-                ReaderChapter(
-                    index = chapterCounter,
-                    title = title,
-                    blocks = blocks
+            // Collect major heading boundaries for splitting single-file EPUBs
+            val splitPoints = result.blocks.mapIndexedNotNull { idx, block ->
+                if (block is ReaderBlock.Heading && block.level <= 2 && block.plainText.isNotBlank()) {
+                    idx to block.plainText.trim()
+                } else null
+            }
+
+            extractedList.add(
+                ExtractedChapterData(
+                    path = path,
+                    fallbackTitle = tocLabel ?: firstHeading ?: docTitle ?: "",
+                    blocks = result.blocks,
+                    anchorMap = result.anchorMap,
+                    headingSplitIndices = splitPoints
                 )
             )
-            chapterCounter++
+        }
+
+        // Build final chapters, intelligently splitting huge single-file EPUBs by H1/H2 or TOC anchors
+        val chapters = mutableListOf<ReaderChapter>()
+        // Track mapping from (originalPath, originalBlockIdx) -> (finalChapterIdx, finalBlockIdx)
+        val pathAnchorLookup = mutableMapOf<String, MutableList<Pair<IntRange, Pair<Int, Int>>>>()
+
+        val shouldSplitSingleFile = extractedList.size <= 2 && extractedList.any { it.blocks.size >= 18 }
+
+        for (extracted in extractedList) {
+            val h1Splits = extracted.blocks.mapIndexedNotNull { idx, block ->
+                if (block is ReaderBlock.Heading && block.level == 1 && block.plainText.isNotBlank()) {
+                    idx to block.plainText.trim()
+                } else null
+            }
+            val chosenSplits = when {
+                !shouldSplitSingleFile -> emptyList()
+                h1Splits.size >= 2 -> h1Splits
+                extracted.headingSplitIndices.size >= 2 -> extracted.headingSplitIndices
+                else -> {
+                    // Try splitting by TOC fragment anchors pointing into this single file
+                    val fragTargets = rawTocEntries
+                        .filter { it.resolvedPath.equals(extracted.path, ignoreCase = true) ||
+                            it.resolvedPath.substringAfterLast('/').equals(extracted.path.substringAfterLast('/'), ignoreCase = true) }
+                        .mapNotNull { entry ->
+                            val idx = extracted.anchorMap[entry.fragment] ?: return@mapNotNull null
+                            idx to entry.label
+                        }
+                        .distinctBy { it.first }
+                        .sortedBy { it.first }
+                    if (fragTargets.size >= 2) fragTargets else emptyList()
+                }
+            }
+
+            if (chosenSplits.size >= 2) {
+                val boundaries = mutableListOf<Triple<Int, Int, String>>()
+                if (chosenSplits.first().first > 0) {
+                    boundaries.add(
+                        Triple(
+                            0,
+                            chosenSplits.first().first,
+                            extracted.fallbackTitle.ifBlank { "Opening" }
+                        )
+                    )
+                }
+                chosenSplits.forEachIndexed { i, (startIdx, headingTitle) ->
+                    val endIdx = if (i + 1 < chosenSplits.size) chosenSplits[i + 1].first else extracted.blocks.size
+                    if (endIdx > startIdx) {
+                        boundaries.add(Triple(startIdx, endIdx, headingTitle))
+                    }
+                }
+
+                boundaries.forEach { (start, end, title) ->
+                    val subBlocks = extracted.blocks.subList(start, end)
+                    val newChapterIdx = chapters.size
+                    val remappedAnchors = extracted.anchorMap
+                        .filterValues { it in start until end }
+                        .mapValues { (_, oldIdx) -> oldIdx - start }
+                    chapters.add(
+                        ReaderChapter(
+                            index = newChapterIdx,
+                            title = title.ifBlank { "Chapter ${newChapterIdx + 1}" },
+                            blocks = subBlocks,
+                            anchorMap = remappedAnchors
+                        )
+                    )
+                    pathAnchorLookup.getOrPut(extracted.path) { mutableListOf() }
+                        .add((start until end) to (newChapterIdx to start))
+                }
+            } else {
+                val newChapterIdx = chapters.size
+                chapters.add(
+                    ReaderChapter(
+                        index = newChapterIdx,
+                        title = extracted.fallbackTitle.ifBlank { "Chapter ${newChapterIdx + 1}" },
+                        blocks = extracted.blocks,
+                        anchorMap = extracted.anchorMap
+                    )
+                )
+                pathAnchorLookup.getOrPut(extracted.path) { mutableListOf() }
+                    .add((0 until extracted.blocks.size) to (newChapterIdx to 0))
+            }
         }
 
         if (chapters.isEmpty()) {
@@ -142,85 +290,231 @@ object EpubParser {
             )
         }
 
+        // Resolve TOC entries into exact (chapterIndex, blockIndex)
+        val resolvedToc = resolveTocItems(rawTocEntries, chapters, pathAnchorLookup)
+        val headings = buildHeadingsIndex(chapters)
+
         return ParsedBook(
             title = bookTitle,
             author = author,
-            chapters = chapters
+            chapters = chapters,
+            toc = resolvedToc,
+            headings = headings
         )
     }
 
-    private fun parseNcxTitles(entries: Map<String, ByteArray>, ncxPath: String?): Map<String, String> {
-        if (ncxPath == null) return emptyMap()
-        val bytes = findEntry(entries, ncxPath) ?: return emptyMap()
-        val ncxDir = ncxPath.substringBeforeLast('/', "")
-        val map = mutableMapOf<String, String>()
-        runCatching {
-            val doc = Jsoup.parse(String(bytes, Charsets.UTF_8), "", Parser.xmlParser())
-            doc.select("navPoint").forEach { navPoint ->
-                val label = navPoint.selectFirst("navLabel > text")?.text()?.trim().orEmpty()
-                val srcRaw = navPoint.selectFirst("content")?.attr("src").orEmpty()
-                    .substringBefore('#')
-                val resolved = resolveRelative(ncxDir, decodePath(srcRaw))
-                if (label.isNotBlank() && srcRaw.isNotBlank()) {
-                    map.putIfAbsent(resolved, label)
-                    map.putIfAbsent(resolved.substringAfterLast('/'), label)
+    private fun resolveTocItems(
+        rawEntries: List<RawTocEntry>,
+        chapters: List<ReaderChapter>,
+        pathRanges: Map<String, List<Pair<IntRange, Pair<Int, Int>>>>
+    ): List<ReaderTocItem> {
+        if (rawEntries.isEmpty()) return emptyList()
+        val items = mutableListOf<ReaderTocItem>()
+
+        for (entry in rawEntries) {
+            if (entry.label.isBlank()) continue
+            val matchedKey = pathRanges.keys.firstOrNull { key ->
+                key.equals(entry.resolvedPath, ignoreCase = true) ||
+                    key.substringAfterLast('/').equals(entry.resolvedPath.substringAfterLast('/'), ignoreCase = true)
+            } ?: continue
+
+            val ranges = pathRanges[matchedKey] ?: continue
+            var targetChapter = ranges.first().second.first
+            var targetBlock = 0
+
+            if (entry.fragment.isNotBlank()) {
+                for ((_, chPair) in ranges) {
+                    val ch = chapters.getOrNull(chPair.first) ?: continue
+                    val localBlock = ch.anchorMap[entry.fragment]
+                    if (localBlock != null) {
+                        targetChapter = ch.index
+                        targetBlock = localBlock
+                        break
+                    }
                 }
             }
+            items.add(
+                ReaderTocItem(
+                    title = entry.label,
+                    chapterIndex = targetChapter,
+                    blockIndex = targetBlock,
+                    depth = entry.depth.coerceIn(0, 3)
+                )
+            )
         }
-        return map
+        return items
     }
 
-    private fun extractBlocks(root: Element): List<ReaderBlock> {
+    private fun parseNavXhtml(entries: Map<String, ByteArray>, navPath: String?): List<RawTocEntry> {
+        if (navPath == null) return emptyList()
+        val bytes = findEntry(entries, navPath) ?: return emptyList()
+        val navDir = navPath.substringBeforeLast('/', "")
+        val result = mutableListOf<RawTocEntry>()
+
+        runCatching {
+            val doc = Jsoup.parse(String(bytes, Charsets.UTF_8))
+            val tocNav = doc.select("nav").firstOrNull { nav ->
+                val epubType = nav.attr("epub:type").lowercase()
+                val role = nav.attr("role").lowercase()
+                epubType.contains("toc") || role.contains("doc-toc")
+            } ?: doc.select("nav").firstOrNull() ?: return@runCatching
+
+            fun walkList(listEl: Element, depth: Int) {
+                for (li in listEl.children()) {
+                    if (!li.tagName().equals("li", ignoreCase = true)) continue
+                    val link = li.children().firstOrNull { it.tagName().equals("a", ignoreCase = true) }
+                        ?: li.selectFirst("a[href]")
+                    if (link != null) {
+                        val label = link.text().trim()
+                        val href = link.attr("href").trim()
+                        if (label.isNotBlank() && href.isNotBlank()) {
+                            val filePart = decodePath(href.substringBefore('#'))
+                            val fragment = decodePath(href.substringAfter('#', ""))
+                            val resolved = if (filePart.isBlank()) navPath else resolveRelative(navDir, filePart)
+                            result.add(RawTocEntry(label, resolved, fragment, depth))
+                        }
+                    }
+                    li.children().filter {
+                        val t = it.tagName().lowercase()
+                        t == "ol" || t == "ul"
+                    }.forEach { sub -> walkList(sub, depth + 1) }
+                }
+            }
+
+            tocNav.children().filter {
+                val t = it.tagName().lowercase()
+                t == "ol" || t == "ul"
+            }.forEach { list -> walkList(list, 0) }
+        }
+        return result
+    }
+
+    private fun parseNcxToc(entries: Map<String, ByteArray>, ncxPath: String?): List<RawTocEntry> {
+        if (ncxPath == null) return emptyList()
+        val bytes = findEntry(entries, ncxPath) ?: return emptyList()
+        val ncxDir = ncxPath.substringBeforeLast('/', "")
+        val result = mutableListOf<RawTocEntry>()
+
+        runCatching {
+            val doc = Jsoup.parse(String(bytes, Charsets.UTF_8), "", Parser.xmlParser())
+            val navMap = elementsByLocalName(doc, "navMap").firstOrNull() ?: doc
+
+            fun walkNavPoints(parent: Element, depth: Int) {
+                parent.children().forEach { child ->
+                    if (child.tagName().substringAfter(':').equals("navPoint", ignoreCase = true)) {
+                        val label = child.children()
+                            .firstOrNull { it.tagName().substringAfter(':').equals("navLabel", true) }
+                            ?.let { lbl -> elementsByLocalName(lbl, "text").firstOrNull()?.text()?.trim() }
+                            .orEmpty()
+                        val srcRaw = child.children()
+                            .firstOrNull { it.tagName().substringAfter(':').equals("content", true) }
+                            ?.attr("src")
+                            .orEmpty()
+                        if (label.isNotBlank() && srcRaw.isNotBlank()) {
+                            val filePart = decodePath(srcRaw.substringBefore('#'))
+                            val fragment = decodePath(srcRaw.substringAfter('#', ""))
+                            val resolved = resolveRelative(ncxDir, filePart)
+                            result.add(RawTocEntry(label, resolved, fragment, depth))
+                        }
+                        walkNavPoints(child, depth + 1)
+                    }
+                }
+            }
+
+            walkNavPoints(navMap, 0)
+        }
+        return result
+    }
+
+    private data class BlockExtractionResult(
+        val blocks: List<ReaderBlock>,
+        val anchorMap: Map<String, Int>
+    )
+
+    private fun extractBlocksWithAnchors(root: Element): BlockExtractionResult {
         val blocks = mutableListOf<ReaderBlock>()
+        val anchors = mutableMapOf<String, Int>()
+
+        fun recordId(el: Element, targetBlockIdx: Int) {
+            val id = el.id().trim()
+            if (id.isNotBlank()) anchors.putIfAbsent(id, targetBlockIdx)
+            val nameAttr = el.attr("name").trim()
+            if (nameAttr.isNotBlank()) anchors.putIfAbsent(nameAttr, targetBlockIdx)
+            el.select("[id], [name]").forEach { nested ->
+                val nid = nested.id().trim()
+                if (nid.isNotBlank()) anchors.putIfAbsent(nid, targetBlockIdx)
+                val nName = nested.attr("name").trim()
+                if (nName.isNotBlank()) anchors.putIfAbsent(nName, targetBlockIdx)
+            }
+        }
 
         fun visit(element: Element) {
             for (child in element.children()) {
-                when (val tag = child.tagName().lowercase()) {
-                    "script", "style", "svg", "head", "nav" -> continue
+                val tag = child.tagName().lowercase()
+                if (tag in setOf("script", "style", "svg", "head", "nav")) continue
+
+                val selfId = child.id().trim()
+                val beforeIdx = blocks.size
+
+                when (tag) {
                     "h1", "h2", "h3", "h4", "h5", "h6" -> {
                         val annotated = buildStyledText(child)
                         if (annotated.text.isNotBlank()) {
                             val level = tag.drop(1).toIntOrNull()?.coerceIn(1, 6) ?: 2
+                            recordId(child, blocks.size)
                             blocks.add(ReaderBlock.Heading(level, annotated, annotated.text))
+                        } else if (selfId.isNotBlank()) {
+                            anchors.putIfAbsent(selfId, beforeIdx)
                         }
                     }
                     "p" -> {
                         val annotated = buildStyledText(child)
                         if (annotated.text.isNotBlank()) {
+                            recordId(child, blocks.size)
                             blocks.add(ReaderBlock.Paragraph(annotated, annotated.text))
+                        } else if (selfId.isNotBlank()) {
+                            anchors.putIfAbsent(selfId, beforeIdx)
                         }
                     }
                     "blockquote" -> {
                         val annotated = buildStyledText(child)
                         if (annotated.text.isNotBlank()) {
+                            recordId(child, blocks.size)
                             blocks.add(ReaderBlock.Quote(annotated, annotated.text))
                         }
                     }
                     "li" -> {
                         val annotated = buildStyledText(child)
                         if (annotated.text.isNotBlank()) {
+                            recordId(child, blocks.size)
                             blocks.add(ReaderBlock.ListItem("•", annotated, annotated.text))
                         }
                     }
                     "pre" -> {
                         val code = child.wholeText().trim()
                         if (code.isNotBlank()) {
+                            recordId(child, blocks.size)
                             blocks.add(ReaderBlock.CodeBlock(code))
                         }
                     }
-                    "hr" -> blocks.add(ReaderBlock.Divider)
+                    "hr" -> {
+                        if (selfId.isNotBlank()) anchors.putIfAbsent(selfId, blocks.size)
+                        blocks.add(ReaderBlock.Divider)
+                    }
                     else -> {
                         val hasBlockChildren = child.children().any {
                             it.tagName().lowercase() in setOf(
-                                "p", "div", "section", "article", "h1", "h2", "h3",
+                                "p", "div", "section", "article", "header", "main", "h1", "h2", "h3",
                                 "h4", "h5", "h6", "blockquote", "ul", "ol", "li", "pre"
                             )
                         }
+                        if (selfId.isNotBlank()) anchors.putIfAbsent(selfId, beforeIdx)
                         if (hasBlockChildren) {
                             visit(child)
                         } else {
                             val annotated = buildStyledText(child)
                             if (annotated.text.isNotBlank()) {
+                                recordId(child, blocks.size)
                                 blocks.add(ReaderBlock.Paragraph(annotated, annotated.text))
                             }
                         }
@@ -231,7 +525,6 @@ object EpubParser {
 
         visit(root)
 
-        // Fallback for XHTML files with loose text directly in <body>
         if (blocks.isEmpty()) {
             val fallback = buildStyledText(root)
             if (fallback.text.isNotBlank()) {
@@ -239,7 +532,7 @@ object EpubParser {
             }
         }
 
-        return blocks
+        return BlockExtractionResult(blocks, anchors)
     }
 
     private fun buildStyledText(element: Element): AnnotatedString {
@@ -258,7 +551,7 @@ object EpubParser {
                                         fontWeight = if (bold) FontWeight.Bold else null,
                                         fontStyle = if (italic) FontStyle.Italic else null,
                                         fontFamily = if (mono) FontFamily.Monospace else null,
-                                        fontSize = if (mono) 0.88.em else androidx.compose.ui.unit.TextUnit.Unspecified
+                                        fontSize = if (mono) 0.88.em else TextUnit.Unspecified
                                     ),
                                     start,
                                     length
@@ -286,6 +579,12 @@ object EpubParser {
             val startTrim = annotated.text.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
             val endTrim = (annotated.text.indexOfLast { !it.isWhitespace() } + 1).coerceAtLeast(startTrim)
             annotated.subSequence(startTrim, endTrim)
+        }
+    }
+
+    private fun elementsByLocalName(root: Element, localName: String): List<Element> {
+        return root.allElements.filter {
+            it.tagName().substringAfter(':').equals(localName, ignoreCase = true)
         }
     }
 

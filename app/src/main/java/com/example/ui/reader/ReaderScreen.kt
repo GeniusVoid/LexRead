@@ -6,8 +6,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,37 +42,44 @@ import androidx.compose.material.icons.outlined.FormatListBulleted
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.NavigationDrawerItem
-import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -78,15 +88,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.reader.ReaderBlock
-import com.example.reader.ReaderChapter
 import com.example.reader.TappedWordContext
 import com.example.reader.WordContextExtractor
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.toPalette
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+private const val HOLD_TO_DEFINE_MS = 1000L
+private const val HOLD_VISUAL_DELAY_MS = 120L
+
+private data class HoldProgressIndicatorState(
+    val word: String,
+    val progress: Float
+)
 
 @OptIn(FlowPreview::class)
 @Composable
@@ -103,9 +123,12 @@ fun ReaderScreen(
         viewModel.fontManager.resolveFontFamily(settings.selectedFontKey)
     }
 
-    val drawerState = rememberDrawerState(DrawerValue.Closed)
-    val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    var holdIndicator by remember { mutableStateOf<HoldProgressIndicatorState?>(null) }
+
+    // Scrubber drag preview state
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(state.fontMessage) {
         val msg = state.fontMessage
@@ -116,450 +139,603 @@ fun ReaderScreen(
     }
 
     BackHandler {
-        if (drawerState.isOpen) {
-            scope.launch { drawerState.close() }
-        } else {
-            onBack()
+        when {
+            state.showContentsSheet -> viewModel.closeContentsSheet()
+            state.showAppearanceSheet -> viewModel.setAppearanceSheetVisible(false)
+            else -> onBack()
         }
     }
 
-    val chapters = state.parsedBook?.chapters.orEmpty()
+    val parsedBook = state.parsedBook
+    val chapters = parsedBook?.chapters.orEmpty()
     val currentChapter = chapters.getOrNull(state.currentChapterIndex)
     val isPdf = state.book?.format.equals("PDF", ignoreCase = true)
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        gesturesEnabled = chapters.size > 1,
-        drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = palette.surface,
-                drawerContentColor = palette.text
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 18.dp)
-                ) {
-                    Text(
-                        text = if (isPdf) "Pages" else "Chapters",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = state.book?.title ?: "Contents",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = palette.text,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+    val listState = rememberLazyListState()
+    val headerItemsCount = if (currentChapter != null && (state.currentChapterIndex > 0 || (chapters.size > 1 && isPdf))) 1 else 0
+
+    // Dynamically track the most recent heading visible while scrolling
+    val activeHeadingSubtitle by remember(currentChapter, headerItemsCount) {
+        derivedStateOf {
+            val ch = currentChapter ?: return@derivedStateOf ""
+            val currentBlock = (listState.firstVisibleItemIndex - headerItemsCount).coerceAtLeast(0)
+            var found: String? = null
+            for (i in currentBlock.coerceAtMost(ch.blocks.lastIndex) downTo 0) {
+                val blk = ch.blocks[i]
+                if (blk is ReaderBlock.Heading && blk.plainText.isNotBlank()) {
+                    found = blk.plainText.trim()
+                    break
                 }
-                HorizontalDivider(color = palette.divider)
-                LazyColumn(
-                    contentPadding = PaddingValues(vertical = 8.dp, horizontal = 10.dp)
+            }
+            found ?: ch.title
+        }
+    }
+
+    // Execute explicit jump requests for chapter, TOC item, heading, or saved position
+    LaunchedEffect(state.scrollRequest?.requestId, currentChapter?.index) {
+        val req = state.scrollRequest ?: return@LaunchedEffect
+        val ch = currentChapter ?: return@LaunchedEffect
+        if (req.chapterIndex != ch.index) return@LaunchedEffect
+        val targetListIndex = (req.blockIndex + headerItemsCount)
+            .coerceIn(0, (ch.blocks.size + headerItemsCount - 1).coerceAtLeast(0))
+        listState.scrollToItem(targetListIndex, req.scrollOffset.coerceAtLeast(0))
+        viewModel.consumeScrollRequest(req.requestId)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.background)
+    ) {
+        when {
+            state.isLoading -> {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    itemsIndexed(chapters, key = { idx, _ -> idx }) { idx, chapter ->
-                        NavigationDrawerItem(
-                            label = {
-                                Text(
-                                    text = chapter.title,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                            },
-                            selected = idx == state.currentChapterIndex,
-                            onClick = {
-                                viewModel.goToChapter(idx)
-                                scope.launch { drawerState.close() }
-                            },
-                            colors = NavigationDrawerItemDefaults.colors(
-                                selectedContainerColor = palette.accent.copy(alpha = 0.16f),
-                                selectedTextColor = palette.accent,
-                                unselectedTextColor = palette.text
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(color = palette.accent)
+                        Text(
+                            text = "Preparing your book…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.muted
+                        )
+                    }
+                }
+            }
+
+            state.loadError != null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Could not open book",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = palette.text
+                        )
+                        Text(
+                            text = state.loadError.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.muted
+                        )
+                    }
+                }
+            }
+
+            isPdf && state.pdfViewMode == PdfViewMode.ORIGINAL -> {
+                PdfOriginalViewer(
+                    filePath = state.book?.filePath.orEmpty(),
+                    pageIndex = state.currentChapterIndex,
+                    backgroundColor = palette.background,
+                    mutedColor = palette.muted,
+                    onSingleTap = { viewModel.toggleChrome() }
+                )
+            }
+
+            currentChapter != null -> {
+                // Save exact reading position as user scrolls
+                LaunchedEffect(listState, currentChapter.index, headerItemsCount) {
+                    snapshotFlow {
+                        listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                    }
+                        .distinctUntilChanged()
+                        .debounce(350L)
+                        .collect { (rawIdx, off) ->
+                            val blockIdx = (rawIdx - headerItemsCount).coerceAtLeast(0)
+                            viewModel.updateScrollPosition(
+                                firstVisibleItemIndex = blockIdx,
+                                scrollOffset = off,
+                                totalItemsInChapter = currentChapter.blocks.size
                             )
+                        }
+                }
+
+                DisposableEffect(currentChapter.index, headerItemsCount) {
+                    onDispose {
+                        val blockIdx = (listState.firstVisibleItemIndex - headerItemsCount).coerceAtLeast(0)
+                        viewModel.updateScrollPosition(
+                            firstVisibleItemIndex = blockIdx,
+                            scrollOffset = listState.firstVisibleItemScrollOffset,
+                            totalItemsInChapter = currentChapter.blocks.size
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(onTap = { viewModel.toggleChrome() })
+                        },
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 700.dp),
+                        contentPadding = PaddingValues(
+                            start = settings.horizontalMarginDp.dp,
+                            end = settings.horizontalMarginDp.dp,
+                            top = 86.dp,
+                            bottom = 136.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        // Top inline navigation strip (Previous chapter or PDF page label)
+                        if (state.currentChapterIndex > 0 || (chapters.size > 1 && isPdf)) {
+                            item(key = "chapter_top_strip_${currentChapter.index}") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (state.currentChapterIndex > 0) {
+                                        val prev = chapters[state.currentChapterIndex - 1]
+                                        Surface(
+                                            onClick = { viewModel.goToChapter(prev.index, 0) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = palette.surface.copy(alpha = 0.85f),
+                                            border = BorderStroke(1.dp, palette.divider),
+                                            modifier = Modifier.testTag("inline_prev_chapter_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.AutoMirrored.Filled.NavigateBefore,
+                                                    contentDescription = null,
+                                                    tint = palette.accent,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = prev.title,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.muted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.widthIn(max = 200.dp)
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.width(1.dp))
+                                    }
+
+                                    if (isPdf && chapters.size > 1) {
+                                        Text(
+                                            text = "PAGE ${state.currentChapterIndex + 1} / ${chapters.size}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.muted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        itemsIndexed(
+                            items = currentChapter.blocks,
+                            key = { idx, _ -> "${currentChapter.index}_$idx" }
+                        ) { _, block ->
+                            ReaderBlockItem(
+                                block = block,
+                                fontFamily = fontFamily,
+                                fontSizeSp = settings.fontSizeSp,
+                                lineHeightMultiplier = settings.lineHeightMultiplier,
+                                textColor = palette.text,
+                                mutedColor = palette.muted,
+                                surfaceColor = palette.surface,
+                                accentColor = palette.accent,
+                                quoteBarColor = palette.quoteBar,
+                                dividerColor = palette.divider,
+                                onWordHeld = viewModel::onWordHeldForLookup,
+                                onToggleChrome = viewModel::toggleChrome,
+                                onHoldProgressChanged = { holdIndicator = it }
+                            )
+                        }
+
+                        if (state.currentChapterIndex < chapters.lastIndex) {
+                            item(key = "next_chapter_cta_${currentChapter.index}") {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Surface(
+                                    onClick = { viewModel.goToChapter(state.currentChapterIndex + 1, 0) },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = palette.surface,
+                                    border = BorderStroke(1.dp, palette.divider),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("inline_next_chapter_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (isPdf) "NEXT PAGE" else "NEXT CHAPTER",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.accent
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = chapters[state.currentChapterIndex + 1].title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = palette.text,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.NavigateNext,
+                                            contentDescription = null,
+                                            tint = palette.accent
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Top Floating Hold-to-Define Progress Pill (never obscured by thumb!)
+        AnimatedVisibility(
+            visible = holdIndicator != null,
+            enter = fadeIn() + slideInVertically { -it / 2 },
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(top = 64.dp, start = 24.dp, end = 24.dp)
+        ) {
+            holdIndicator?.let { info ->
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.5.dp, palette.accent.copy(alpha = 0.55f)),
+                    shadowElevation = 6.dp
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(min = 210.dp, max = 300.dp)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                progress = { info.progress },
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.5.dp,
+                                color = palette.accent,
+                                trackColor = palette.divider
+                            )
+                            Text(
+                                text = "Hold to define “${info.word}”",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = palette.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { info.progress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = palette.accent,
+                            trackColor = palette.divider
                         )
                     }
                 }
             }
         }
-    ) {
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .background(palette.background)
+
+        // Top Distraction-Free Toolbar
+        AnimatedVisibility(
+            visible = state.chromeVisible,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+            modifier = Modifier.align(Alignment.TopCenter)
         ) {
-            when {
-                state.isLoading -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(color = palette.accent)
-                            Text(
-                                text = "Preparing your book…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.muted
-                            )
-                        }
-                    }
-                }
-
-                state.loadError != null -> {
-                    Box(
+            Surface(
+                color = palette.surface.copy(alpha = 0.97f),
+                shadowElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
+                    Row(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.testTag("reader_back_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back to Library",
+                                tint = palette.text
+                            )
+                        }
+
                         Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = parsedBook != null) {
+                                    viewModel.openContentsSheet(ContentsTab.CHAPTERS)
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
                         ) {
                             Text(
-                                text = "Could not open book",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = palette.text
+                                text = state.book?.title ?: "Reader",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = state.loadError.orEmpty(),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.muted
-                            )
-                        }
-                    }
-                }
-
-                isPdf && state.pdfViewMode == PdfViewMode.ORIGINAL -> {
-                    val filePath = state.book?.filePath.orEmpty()
-                    PdfOriginalViewer(
-                        filePath = filePath,
-                        pageIndex = state.currentChapterIndex,
-                        backgroundColor = palette.background,
-                        mutedColor = palette.muted,
-                        onSingleTap = { viewModel.toggleChrome() }
-                    )
-                }
-
-                currentChapter != null -> {
-                    val listState = rememberLazyListState(
-                        initialFirstVisibleItemIndex = state.initialScrollIndex,
-                        initialFirstVisibleItemScrollOffset = state.initialScrollOffset
-                    )
-
-                    // Scroll to restored position or top when switching chapters
-                    LaunchedEffect(state.currentChapterIndex, state.parsedBook) {
-                        if (state.initialScrollIndex == 0 && state.initialScrollOffset == 0) {
-                            listState.scrollToItem(0, 0)
-                        }
-                    }
-
-                    // Persist exact reading position on scroll
-                    LaunchedEffect(listState, state.currentChapterIndex) {
-                        snapshotFlow {
-                            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-                        }
-                            .distinctUntilChanged()
-                            .debounce(350L)
-                            .collect { (idx, off) ->
-                                viewModel.updateScrollPosition(
-                                    firstVisibleItemIndex = idx,
-                                    scrollOffset = off,
-                                    totalItemsInChapter = currentChapter.blocks.size
+                            if (activeHeadingSubtitle.isNotBlank()) {
+                                Text(
+                                    text = activeHeadingSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                    }
-
-                    DisposableEffect(state.currentChapterIndex) {
-                        onDispose {
-                            viewModel.updateScrollPosition(
-                                firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                                scrollOffset = listState.firstVisibleItemScrollOffset,
-                                totalItemsInChapter = currentChapter.blocks.size
-                            )
                         }
-                    }
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTapGestures(onTap = { viewModel.toggleChrome() })
-                            },
-                        contentAlignment = Alignment.TopCenter
-                    ) {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .widthIn(max = 700.dp),
-                            contentPadding = PaddingValues(
-                                start = settings.horizontalMarginDp.dp,
-                                end = settings.horizontalMarginDp.dp,
-                                top = 84.dp,
-                                bottom = 96.dp
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            if (chapters.size > 1 && isPdf) {
-                                item(key = "pdf_page_label") {
+                        if (isPdf) {
+                            Surface(
+                                onClick = { viewModel.togglePdfMode() },
+                                shape = RoundedCornerShape(10.dp),
+                                color = palette.accent.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .padding(end = 2.dp)
+                                    .testTag("pdf_mode_toggle")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (state.pdfViewMode == PdfViewMode.REFLOW) {
+                                            Icons.Outlined.PictureAsPdf
+                                        } else {
+                                            Icons.Outlined.Description
+                                        },
+                                        contentDescription = "Toggle PDF mode",
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                     Text(
-                                        text = "PAGE ${state.currentChapterIndex + 1} OF ${chapters.size}  •  REFLOW MODE",
+                                        text = if (state.pdfViewMode == PdfViewMode.REFLOW) "Original" else "Reflow",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = palette.muted,
-                                        modifier = Modifier.padding(bottom = 4.dp)
+                                        color = palette.accent
                                     )
                                 }
                             }
+                        }
 
-                            itemsIndexed(
-                                items = currentChapter.blocks,
-                                key = { idx, _ -> "${currentChapter.index}_$idx" }
-                            ) { _, block ->
-                                ReaderBlockItem(
-                                    block = block,
-                                    fontFamily = fontFamily,
-                                    fontSizeSp = settings.fontSizeSp,
-                                    lineHeightMultiplier = settings.lineHeightMultiplier,
-                                    textColor = palette.text,
-                                    mutedColor = palette.muted,
-                                    surfaceColor = palette.surface,
-                                    quoteBarColor = palette.quoteBar,
-                                    dividerColor = palette.divider,
-                                    onWordTapped = viewModel::onWordTapped,
-                                    onMarginTapped = viewModel::toggleChrome
-                                )
-                            }
+                        IconButton(
+                            onClick = { viewModel.openContentsSheet(ContentsTab.CHAPTERS) },
+                            enabled = parsedBook != null,
+                            modifier = Modifier.testTag("reader_contents_button")
+                        ) {
+                            Icon(
+                                Icons.Outlined.FormatListBulleted,
+                                contentDescription = "Contents, chapters, and headings",
+                                tint = palette.text
+                            )
+                        }
 
-                            if (state.currentChapterIndex < chapters.lastIndex) {
-                                item(key = "next_chapter_cta") {
-                                    Spacer(modifier = Modifier.height(12.dp))
-                                    Surface(
-                                        onClick = { viewModel.goToChapter(state.currentChapterIndex + 1) },
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = palette.surface,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("inline_next_chapter_button")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = if (isPdf) "NEXT PAGE" else "NEXT CHAPTER",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = palette.muted
-                                                )
-                                                Text(
-                                                    text = chapters[state.currentChapterIndex + 1].title,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = palette.text,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            Icon(
-                                                Icons.AutoMirrored.Filled.NavigateNext,
-                                                contentDescription = null,
-                                                tint = palette.accent
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                        IconButton(
+                            onClick = { viewModel.setAppearanceSheetVisible(true) },
+                            modifier = Modifier.testTag("reader_appearance_button")
+                        ) {
+                            Icon(
+                                Icons.Outlined.TextFields,
+                                contentDescription = "Reader appearance",
+                                tint = palette.text
+                            )
                         }
                     }
+                    HorizontalDivider(color = palette.divider)
                 }
             }
+        }
 
-            // Top Distraction-Free Toolbar
-            AnimatedVisibility(
-                visible = state.chromeVisible,
-                enter = fadeIn() + slideInVertically { -it },
-                exit = fadeOut() + slideOutVertically { -it },
-                modifier = Modifier.align(Alignment.TopCenter)
+        // Bottom Navigation Toolbar with Scrubber Slider + Contents Pill + Prev/Next
+        AnimatedVisibility(
+            visible = state.chromeVisible && !state.isLoading && state.loadError == null,
+            enter = fadeIn() + slideInVertically { it },
+            exit = fadeOut() + slideOutVertically { it },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Surface(
+                color = palette.surface.copy(alpha = 0.97f),
+                shadowElevation = 3.dp,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Surface(
-                    color = palette.surface.copy(alpha = 0.96f),
-                    shadowElevation = 2.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
-                        Row(
+                Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
+                    HorizontalDivider(color = palette.divider)
+
+                    if (chapters.size > 1) {
+                        val sliderPos = if (isScrubbing) scrubValue else state.currentChapterIndex.toFloat()
+                        val previewChapter = chapters.getOrNull(sliderPos.roundToInt().coerceIn(0, chapters.lastIndex))
+
+                        if (isScrubbing && previewChapter != null) {
+                            Text(
+                                text = "${if (isPdf) "Page" else "Ch"} ${previewChapter.index + 1}: ${previewChapter.title}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp)
+                                    .padding(top = 8.dp)
+                            )
+                        }
+
+                        Slider(
+                            value = sliderPos,
+                            onValueChange = {
+                                isScrubbing = true
+                                scrubValue = it
+                            },
+                            onValueChangeFinished = {
+                                val target = scrubValue.roundToInt().coerceIn(0, chapters.lastIndex)
+                                isScrubbing = false
+                                viewModel.goToChapter(target, 0)
+                            },
+                            valueRange = 0f..chapters.lastIndex.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = palette.accent,
+                                activeTrackColor = palette.accent,
+                                inactiveTrackColor = palette.divider
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(
-                                onClick = onBack,
-                                modifier = Modifier.testTag("reader_back_button")
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back to Library",
-                                    tint = palette.text
-                                )
-                            }
+                                .padding(horizontal = 16.dp)
+                                .height(34.dp)
+                                .testTag("reader_chapter_scrubber")
+                        )
+                    }
 
-                            Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        IconButton(
+                            onClick = { viewModel.goToChapter(state.currentChapterIndex - 1, 0) },
+                            enabled = state.currentChapterIndex > 0,
+                            modifier = Modifier.testTag("reader_prev_chapter")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.NavigateBefore,
+                                contentDescription = if (isPdf) "Previous page" else "Previous chapter",
+                                tint = if (state.currentChapterIndex > 0) palette.text else palette.muted.copy(alpha = 0.35f)
+                            )
+                        }
+
+                        Surface(
+                            onClick = {
+                                val defaultTab = if (chapters.size <= 1 && (parsedBook?.headings?.isNotEmpty() == true)) {
+                                    ContentsTab.HEADINGS
+                                } else ContentsTab.CHAPTERS
+                                viewModel.openContentsSheet(defaultTab)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.background.copy(alpha = 0.7f),
+                            border = BorderStroke(1.dp, palette.divider),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 6.dp)
+                                .testTag("reader_bottom_contents_pill")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                val unitLabel = if (isPdf) "Page" else "Ch"
                                 Text(
-                                    text = state.book?.title ?: "Reader",
-                                    style = MaterialTheme.typography.titleSmall,
+                                    text = "$unitLabel ${state.currentChapterIndex + 1} / ${chapters.size.coerceAtLeast(1)}  ·  ${state.progressPercent}%  ·  Contents",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = palette.text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (currentChapter != null && chapters.size > 1) {
-                                    Text(
-                                        text = currentChapter.title,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
-                            if (isPdf) {
-                                Surface(
-                                    onClick = { viewModel.togglePdfMode() },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = palette.accent.copy(alpha = 0.14f),
-                                    modifier = Modifier
-                                        .padding(end = 2.dp)
-                                        .testTag("pdf_mode_toggle")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = if (state.pdfViewMode == PdfViewMode.REFLOW) {
-                                                Icons.Outlined.PictureAsPdf
-                                            } else {
-                                                Icons.Outlined.Description
-                                            },
-                                            contentDescription = "Toggle PDF mode",
-                                            tint = palette.accent,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = if (state.pdfViewMode == PdfViewMode.REFLOW) "Original" else "Reflow",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.accent
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (chapters.size > 1) {
-                                IconButton(
-                                    onClick = { scope.launch { drawerState.open() } },
-                                    modifier = Modifier.testTag("reader_chapters_button")
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.FormatListBulleted,
-                                        contentDescription = "Chapters",
-                                        tint = palette.text
-                                    )
-                                }
-                            }
-
-                            IconButton(
-                                onClick = { viewModel.setAppearanceSheetVisible(true) },
-                                modifier = Modifier.testTag("reader_appearance_button")
-                            ) {
-                                Icon(
-                                    Icons.Outlined.TextFields,
-                                    contentDescription = "Reader appearance",
-                                    tint = palette.text
+                                Text(
+                                    text = "Hold any word 1s to define",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                    color = palette.muted,
+                                    maxLines = 1
                                 )
                             }
                         }
-                        HorizontalDivider(color = palette.divider)
-                    }
-                }
-            }
 
-            // Bottom Navigation & Progress Toolbar
-            AnimatedVisibility(
-                visible = state.chromeVisible && !state.isLoading && state.loadError == null,
-                enter = fadeIn() + slideInVertically { it },
-                exit = fadeOut() + slideOutVertically { it },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            ) {
-                Surface(
-                    color = palette.surface.copy(alpha = 0.96f),
-                    shadowElevation = 2.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
-                        HorizontalDivider(color = palette.divider)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                        IconButton(
+                            onClick = { viewModel.goToChapter(state.currentChapterIndex + 1, 0) },
+                            enabled = state.currentChapterIndex < chapters.lastIndex,
+                            modifier = Modifier.testTag("reader_next_chapter")
                         ) {
-                            IconButton(
-                                onClick = { viewModel.goToChapter(state.currentChapterIndex - 1) },
-                                enabled = state.currentChapterIndex > 0,
-                                modifier = Modifier.testTag("reader_prev_chapter")
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.NavigateBefore,
-                                    contentDescription = if (isPdf) "Previous page" else "Previous chapter",
-                                    tint = if (state.currentChapterIndex > 0) palette.text else palette.muted.copy(alpha = 0.35f)
-                                )
-                            }
-
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                val unitLabel = if (isPdf) "Page" else "Ch"
-                                Text(
-                                    text = "$unitLabel ${state.currentChapterIndex + 1} / ${chapters.size.coerceAtLeast(1)}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.text
-                                )
-                                Text(
-                                    text = "${state.progressPercent}% read • Tap any word to define",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.muted
-                                )
-                            }
-
-                            IconButton(
-                                onClick = { viewModel.goToChapter(state.currentChapterIndex + 1) },
-                                enabled = state.currentChapterIndex < chapters.lastIndex,
-                                modifier = Modifier.testTag("reader_next_chapter")
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.NavigateNext,
-                                    contentDescription = if (isPdf) "Next page" else "Next chapter",
-                                    tint = if (state.currentChapterIndex < chapters.lastIndex) palette.text else palette.muted.copy(alpha = 0.35f)
-                                )
-                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.NavigateNext,
+                                contentDescription = if (isPdf) "Next page" else "Next chapter",
+                                tint = if (state.currentChapterIndex < chapters.lastIndex) palette.text else palette.muted.copy(alpha = 0.35f)
+                            )
                         }
                     }
                 }
             }
-
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 72.dp)
-            )
         }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 112.dp)
+        )
+    }
+
+    if (state.showContentsSheet && parsedBook != null) {
+        ReaderContentsSheet(
+            parsedBook = parsedBook,
+            isPdf = isPdf,
+            currentChapterIndex = state.currentChapterIndex,
+            initialTab = state.contentsInitialTab,
+            palette = palette,
+            onDismiss = viewModel::closeContentsSheet,
+            onJumpToChapter = { chapterIdx, blockIdx ->
+                viewModel.goToChapter(chapterIdx, blockIdx)
+            }
+        )
     }
 
     if (state.showAppearanceSheet) {
@@ -593,13 +769,15 @@ private fun ReaderBlockItem(
     fontFamily: FontFamily,
     fontSizeSp: Float,
     lineHeightMultiplier: Float,
-    textColor: androidx.compose.ui.graphics.Color,
-    mutedColor: androidx.compose.ui.graphics.Color,
-    surfaceColor: androidx.compose.ui.graphics.Color,
-    quoteBarColor: androidx.compose.ui.graphics.Color,
-    dividerColor: androidx.compose.ui.graphics.Color,
-    onWordTapped: (TappedWordContext) -> Unit,
-    onMarginTapped: () -> Unit
+    textColor: Color,
+    mutedColor: Color,
+    surfaceColor: Color,
+    accentColor: Color,
+    quoteBarColor: Color,
+    dividerColor: Color,
+    onWordHeld: (TappedWordContext) -> Unit,
+    onToggleChrome: () -> Unit,
+    onHoldProgressChanged: (HoldProgressIndicatorState?) -> Unit
 ) {
     when (block) {
         is ReaderBlock.Heading -> {
@@ -610,7 +788,7 @@ private fun ReaderBlockItem(
                 else -> 1.04f
             }
             val topPad = if (block.level <= 2) 10.dp else 4.dp
-            TappableText(
+            HoldToDefineText(
                 annotated = block.text,
                 plainText = block.plainText,
                 style = TextStyle(
@@ -620,8 +798,10 @@ private fun ReaderBlockItem(
                     fontWeight = FontWeight.Bold,
                     color = textColor
                 ),
-                onWordTapped = onWordTapped,
-                onMarginTapped = onMarginTapped,
+                highlightColor = accentColor.copy(alpha = 0.24f),
+                onWordHeld = onWordHeld,
+                onToggleChrome = onToggleChrome,
+                onHoldProgressChanged = onHoldProgressChanged,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = topPad)
@@ -629,7 +809,7 @@ private fun ReaderBlockItem(
         }
 
         is ReaderBlock.Paragraph -> {
-            TappableText(
+            HoldToDefineText(
                 annotated = block.text,
                 plainText = block.plainText,
                 style = TextStyle(
@@ -638,8 +818,10 @@ private fun ReaderBlockItem(
                     lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
                     color = textColor
                 ),
-                onWordTapped = onWordTapped,
-                onMarginTapped = onMarginTapped,
+                highlightColor = accentColor.copy(alpha = 0.24f),
+                onWordHeld = onWordHeld,
+                onToggleChrome = onToggleChrome,
+                onHoldProgressChanged = onHoldProgressChanged,
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -660,7 +842,7 @@ private fun ReaderBlockItem(
                         .align(Alignment.CenterVertically)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
-                TappableText(
+                HoldToDefineText(
                     annotated = block.text,
                     plainText = block.plainText,
                     style = TextStyle(
@@ -670,8 +852,10 @@ private fun ReaderBlockItem(
                         fontStyle = FontStyle.Italic,
                         color = mutedColor
                     ),
-                    onWordTapped = onWordTapped,
-                    onMarginTapped = onMarginTapped,
+                    highlightColor = accentColor.copy(alpha = 0.24f),
+                    onWordHeld = onWordHeld,
+                    onToggleChrome = onToggleChrome,
+                    onHoldProgressChanged = onHoldProgressChanged,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -695,7 +879,7 @@ private fun ReaderBlockItem(
                     ),
                     modifier = Modifier.padding(end = 10.dp)
                 )
-                TappableText(
+                HoldToDefineText(
                     annotated = block.text,
                     plainText = block.plainText,
                     style = TextStyle(
@@ -704,8 +888,10 @@ private fun ReaderBlockItem(
                         lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
                         color = textColor
                     ),
-                    onWordTapped = onWordTapped,
-                    onMarginTapped = onMarginTapped,
+                    highlightColor = accentColor.copy(alpha = 0.24f),
+                    onWordHeld = onWordHeld,
+                    onToggleChrome = onToggleChrome,
+                    onHoldProgressChanged = onHoldProgressChanged,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -740,41 +926,121 @@ private fun ReaderBlockItem(
 }
 
 @Composable
-private fun TappableText(
+private fun HoldToDefineText(
     annotated: AnnotatedString,
     plainText: String,
     style: TextStyle,
-    onWordTapped: (TappedWordContext) -> Unit,
-    onMarginTapped: () -> Unit,
+    highlightColor: Color,
+    onWordHeld: (TappedWordContext) -> Unit,
+    onToggleChrome: () -> Unit,
+    onHoldProgressChanged: (HoldProgressIndicatorState?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var highlightedRange by remember { mutableStateOf<IntRange?>(null) }
+    val haptic = LocalHapticFeedback.current
+    val viewConfig = LocalViewConfiguration.current
+    val scope = rememberCoroutineScope()
+
+    val displayedText = remember(annotated, highlightedRange, highlightColor) {
+        val range = highlightedRange
+        if (range == null || range.first < 0 || range.last >= annotated.length) {
+            annotated
+        } else {
+            buildAnnotatedString {
+                append(annotated)
+                addStyle(
+                    SpanStyle(background = highlightColor),
+                    range.first,
+                    (range.last + 1).coerceAtMost(annotated.length)
+                )
+            }
+        }
+    }
 
     Text(
-        text = annotated,
+        text = displayedText,
         style = style,
         onTextLayout = { layoutResult = it },
         modifier = modifier.pointerInput(plainText) {
-            detectTapGestures { offset ->
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val downPos = down.position
                 val layout = layoutResult
-                if (layout == null || plainText.isBlank()) {
-                    onMarginTapped()
-                    return@detectTapGestures
+
+                // Identify whether press began on a real word
+                val wordCtx = if (layout != null && plainText.isNotBlank()) {
+                    val line = layout.getLineForVerticalPosition(downPos.y)
+                    val lineLeft = layout.getLineLeft(line)
+                    val lineRight = layout.getLineRight(line)
+                    if (downPos.x in (lineLeft - 6f)..(lineRight + 10f)) {
+                        val charOffset = layout.getOffsetForPosition(downPos)
+                        WordContextExtractor.extractAtOffset(plainText, charOffset)
+                    } else null
+                } else null
+
+                var holdTriggered = false
+                var movedBeyondSlop = false
+                var holdJob: Job? = null
+
+                if (wordCtx != null) {
+                    holdJob = scope.launch {
+                        val startNanos = withFrameNanos { it }
+                        while (!movedBeyondSlop && !holdTriggered) {
+                            val nowNanos = withFrameNanos { it }
+                            val elapsedMs = (nowNanos - startNanos) / 1_000_000L
+                            if (elapsedMs >= HOLD_VISUAL_DELAY_MS) {
+                                highlightedRange = wordCtx.startIndex until wordCtx.endIndex
+                                val frac = ((elapsedMs - HOLD_VISUAL_DELAY_MS).toFloat() /
+                                    (HOLD_TO_DEFINE_MS - HOLD_VISUAL_DELAY_MS).toFloat()).coerceIn(0f, 1f)
+                                onHoldProgressChanged(
+                                    HoldProgressIndicatorState(
+                                        word = wordCtx.cleanedWord,
+                                        progress = frac
+                                    )
+                                )
+                            }
+                            if (elapsedMs >= HOLD_TO_DEFINE_MS) {
+                                holdTriggered = true
+                                highlightedRange = null
+                                onHoldProgressChanged(null)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onWordHeld(wordCtx)
+                                break
+                            }
+                        }
+                    }
                 }
-                val line = layout.getLineForVerticalPosition(offset.y)
-                val lineRight = layout.getLineRight(line)
-                val lineLeft = layout.getLineLeft(line)
-                // If user tapped outside the rendered text line (empty margin), toggle toolbars
-                if (offset.x < lineLeft - 6f || offset.x > lineRight + 10f) {
-                    onMarginTapped()
-                    return@detectTapGestures
-                }
-                val charOffset = layout.getOffsetForPosition(offset)
-                val context = WordContextExtractor.extractAtOffset(plainText, charOffset)
-                if (context != null) {
-                    onWordTapped(context)
-                } else {
-                    onMarginTapped()
+
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null || !change.pressed) {
+                            if (holdTriggered) {
+                                change?.consume()
+                            } else if (!movedBeyondSlop) {
+                                // Clean quick tap toggles top/bottom toolbars!
+                                onToggleChrome()
+                            }
+                            break
+                        }
+                        val dx = change.position.x - downPos.x
+                        val dy = change.position.y - downPos.y
+                        if (hypot(dx, dy) > viewConfig.touchSlop) {
+                            movedBeyondSlop = true
+                            holdJob?.cancel()
+                            highlightedRange = null
+                            onHoldProgressChanged(null)
+                        }
+                        if (holdTriggered) {
+                            change.consume()
+                        }
+                    }
+                } finally {
+                    holdJob?.cancel()
+                    highlightedRange = null
+                    onHoldProgressChanged(null)
                 }
             }
         }

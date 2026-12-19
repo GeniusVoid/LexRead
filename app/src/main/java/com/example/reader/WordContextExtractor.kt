@@ -3,7 +3,9 @@ package com.example.reader
 data class TappedWordContext(
     val cleanedWord: String,
     val normalizedWord: String,
-    val sourceSentence: String
+    val sourceSentence: String,
+    val startIndex: Int = 0,
+    val endIndex: Int = 0
 )
 
 object WordContextExtractor {
@@ -35,11 +37,17 @@ object WordContextExtractor {
         val cleaned = cleanWord(rawWord)
         if (cleaned.length < 2 && cleaned.none { it.isLetter() }) return null
 
+        val leadingTrim = rawWord.indexOfFirst { it.isLetterOrDigit() }.coerceAtLeast(0)
+        val cleanStart = (start + leadingTrim).coerceIn(0, text.length)
+        val cleanEnd = (cleanStart + cleaned.length).coerceIn(cleanStart, text.length)
+
         val sentence = extractSentence(text, start, end)
         return TappedWordContext(
             cleanedWord = cleaned,
             normalizedWord = cleaned.lowercase(),
-            sourceSentence = sentence
+            sourceSentence = sentence,
+            startIndex = cleanStart,
+            endIndex = cleanEnd
         )
     }
 
