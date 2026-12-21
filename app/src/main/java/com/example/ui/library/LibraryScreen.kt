@@ -212,6 +212,46 @@ fun LibraryScreen(
         }
     }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val backupFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onBackupFolderSelected(context, uri)
+        } else {
+            viewModel.dismissBackupPrompt()
+        }
+    }
+
+    if (!state.backupSettings.promptShown && state.backupSettings.folderUri.isEmpty()) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissBackupPrompt,
+            title = { Text("Set up Backup Folder?") },
+            text = {
+                Text(
+                    "Pick or create a folder on your device so LexRead automatically saves copies of your books, vocabulary, line notes, and settings. " +
+                        "If you ever reinstall, selecting that same folder restores everything automatically."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { backupFolderLauncher.launch(null) },
+                    modifier = Modifier.testTag("first_launch_choose_backup_button")
+                ) {
+                    Text("Choose Folder")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = viewModel::dismissBackupPrompt,
+                    modifier = Modifier.testTag("first_launch_skip_backup_button")
+                ) {
+                    Text("Not Now")
+                }
+            }
+        )
+    }
+
     bookToDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { bookToDelete = null },

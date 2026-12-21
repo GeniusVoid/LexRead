@@ -1,6 +1,7 @@
 package com.example.ui.reader
 
 import android.graphics.Bitmap
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -32,8 +33,28 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.example.reader.PdfParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private object PdfPageBitmapCache {
+    // 24 MB bounded LRU cache for instant page display in Original PDF mode
+    private const val MAX_KB = 24 * 1024
+    private val lru = object : LruCache<String, Bitmap>(MAX_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return (value.byteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
+    fun key(filePath: String, pageIndex: Int, widthPx: Int): String = "$filePath#$pageIndex#$widthPx"
+
+    fun get(filePath: String, pageIndex: Int, widthPx: Int): Bitmap? =
+        lru.get(key(filePath, pageIndex, widthPx))
+
+    fun put(filePath: String, pageIndex: Int, widthPx: Int, bitmap: Bitmap) {
+        lru.put(key(filePath, pageIndex, widthPx), bitmap)
+    }
+}
 
 @Composable
 fun PdfOriginalViewer(
@@ -44,19 +65,42 @@ fun PdfOriginalViewer(
     onSingleTap: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var bitmap by remember(filePath, pageIndex) { mutableStateOf<Bitmap?>(null) }
-    var isRendering by remember(filePath, pageIndex) { mutableStateOf(true) }
+    val targetWidthPx = with(LocalDensity.current) { 1080.dp.roundToPx().coerceIn(800, 1800) }
+    val cachedNow = remember(filePath, pageIndex, targetWidthPx) {
+        PdfPageBitmapCache.get(filePath, pageIndex, targetWidthPx)
+    }
+    var bitmap by remember(filePath, pageIndex, targetWidthPx) { mutableStateOf(cachedNow) }
+    var isRendering by remember(filePath, pageIndex, targetWidthPx) { mutableStateOf(cachedNow == null) }
     var scale by remember(pageIndex) { mutableFloatStateOf(1f) }
     var offset by remember(pageIndex) { mutableStateOf(Offset.Zero) }
-    val targetWidthPx = with(LocalDensity.current) { 1080.dp.roundToPx().coerceIn(800, 1800) }
 
-    LaunchedEffect(filePath, pageIndex) {
-        isRendering = true
-        val rendered = withContext(Dispatchers.IO) {
-            PdfParser.renderPageBitmap(File(filePath), pageIndex, targetWidthPx)
+    LaunchedEffect(filePath, pageIndex, targetWidthPx) {
+        val currentCached = PdfPageBitmapCache.get(filePath, pageIndex, targetWidthPx)
+        if (currentCached != null) {
+            bitmap = currentCached
+            isRendering = false
+        } else {
+            isRendering = true
+            val rendered = withContext(Dispatchers.IO) {
+                PdfParser.renderPageBitmap(File(filePath), pageIndex, targetWidthPx)
+            }
+            if (rendered != null) {
+                PdfPageBitmapCache.put(filePath, pageIndex, targetWidthPx, rendered)
+            }
+            bitmap = rendered
+            isRendering = false
         }
-        bitmap = rendered
-        isRendering = false
+
+        // Gently pre-render the next page in background for instant turning
+        val nextIdx = pageIndex + 1
+        if (PdfPageBitmapCache.get(filePath, nextIdx, targetWidthPx) == null) {
+            launch(Dispatchers.IO) {
+                val nextBmp = PdfParser.renderPageBitmap(File(filePath), nextIdx, targetWidthPx)
+                if (nextBmp != null) {
+                    PdfPageBitmapCache.put(filePath, nextIdx, targetWidthPx, nextBmp)
+                }
+            }
+        }
     }
 
     val transformableState = rememberTransformableState { zoomChange, panChange, _ ->

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Quiz
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Style
@@ -84,6 +85,7 @@ import com.example.ui.theme.SageSavedContainer
 @Composable
 fun VocabScreen(
     viewModel: VocabViewModel,
+    aiCoachViewModel: AiCoachViewModel,
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -132,6 +134,14 @@ fun VocabScreen(
             ActiveRecallQuizScreen(
                 items = state.filteredItems.ifEmpty { state.allItems },
                 onUpdateMastery = viewModel::setMastery,
+                onExit = viewModel::exitPractice
+            )
+            return
+        }
+        PracticeMode.AI_COACH -> {
+            AiCoachScreen(
+                items = state.filteredItems.ifEmpty { state.allItems },
+                viewModel = aiCoachViewModel,
                 onExit = viewModel::exitPractice
             )
             return
@@ -296,6 +306,59 @@ fun VocabScreen(
                                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
                                         )
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "ai_coach_entry") {
+                        Surface(
+                            onClick = { viewModel.startPractice(PracticeMode.AI_COACH) },
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.25f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("start_ai_coach_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Psychology,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "AI Memory Coach",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(5.dp)
+                                        ) {
+                                            Text(
+                                                text = "EXPERIMENTAL",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "Memory hooks, stories, sentence lab & nuance quiz",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.82f)
+                                    )
                                 }
                             }
                         }
@@ -533,6 +596,32 @@ private fun VocabWordCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                    if (entry.generalMeaning.isNotBlank() && entry.generalMeaning != entry.englishMeaning) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "WORD MEANING (GENERAL)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = entry.generalMeaning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "IN THIS CONTEXT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = entry.englishMeaning,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                     Text(
                         text = highlightedSentence,
                         style = MaterialTheme.typography.bodySmall.copy(

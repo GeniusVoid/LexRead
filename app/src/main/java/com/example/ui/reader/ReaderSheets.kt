@@ -8,7 +8,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -26,10 +24,13 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkAdded
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FontDownload
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -40,12 +41,18 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,8 +60,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.local.LineNoteEntity
 import com.example.data.local.ReaderSettings
 import com.example.data.local.ReaderThemeMode
 import com.example.reader.FontManager
@@ -69,9 +78,10 @@ import kotlin.math.roundToInt
 fun WordLookupBottomSheet(
     state: LookupSheetState,
     onDismiss: () -> Unit,
-    onRedefine: (word: String, sentence: String, existingId: Long?) -> Unit,
+    onRedefine: (word: String, sentence: String, existingId: Long?, chapterIndex: Int, blockIndex: Int) -> Unit,
     onUndoDelete: (Long) -> Unit,
-    onRetry: (word: String, sentence: String) -> Unit,
+    onRetry: (word: String, sentence: String, chapterIndex: Int, blockIndex: Int) -> Unit,
+    onAddNoteOnLine: (chapterIndex: Int, blockIndex: Int, lineSnippet: String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     if (state is LookupSheetState.Hidden) return
@@ -86,9 +96,10 @@ fun WordLookupBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             when (state) {
                 is LookupSheetState.Loading -> {
@@ -111,7 +122,7 @@ fun WordLookupBottomSheet(
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.4.dp)
                         Text(
-                            text = "Defining in context with Groq…",
+                            text = "Defining word & context nuance with Groq…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -131,16 +142,45 @@ fun WordLookupBottomSheet(
                                 style = MaterialTheme.typography.displaySmall.copy(fontSize = 28.sp),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shape = RoundedCornerShape(6.dp)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = entry.partOfSpeech,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = entry.partOfSpeech,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                state.usedBackupKeyNumber?.let { keyNum ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Key,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = "Backup Key #$keyNum",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -160,7 +200,7 @@ fun WordLookupBottomSheet(
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(
-                                    text = if (state.justSaved) "Saved to Vault" else "Cached in Vault",
+                                    text = if (state.justSaved) "Saved" else "Cached",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (state.justSaved) SageSaved else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -168,11 +208,68 @@ fun WordLookupBottomSheet(
                         }
                     }
 
-                    Text(
-                        text = entry.englishMeaning,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 25.sp),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    // Dual Meaning Cards: Word Meaning + Context Meaning
+                    if (entry.generalMeaning.isNotBlank() && entry.generalMeaning != entry.englishMeaning) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "WORD MEANING (GENERAL)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = entry.generalMeaning,
+                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "IN THIS CONTEXT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = entry.englishMeaning,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.5.sp, lineHeight = 24.sp),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    if (entry.contextNote.isNotBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "NUANCE NOTE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = entry.contextNote,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
 
                     if (entry.hindiMeaning.isNotBlank()) {
                         Surface(
@@ -198,14 +295,6 @@ fun WordLookupBottomSheet(
                         }
                     }
 
-                    if (entry.contextNote.isNotBlank()) {
-                        Text(
-                            text = entry.contextNote,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
                     Text(
@@ -218,13 +307,35 @@ fun WordLookupBottomSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onAddNoteOnLine(state.chapterIndex, state.blockIndex, entry.sourceSentence)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("lookup_add_line_note_button")
+                    ) {
+                        Icon(Icons.Outlined.EditNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Add / Edit Note on This Line")
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
-                            onClick = { onRedefine(entry.word, entry.sourceSentence, entry.id) },
+                            onClick = {
+                                onRedefine(
+                                    entry.word,
+                                    entry.sourceSentence,
+                                    entry.id,
+                                    state.chapterIndex,
+                                    state.blockIndex
+                                )
+                            },
                             enabled = !state.isRedefining,
                             modifier = Modifier
                                 .weight(1f)
@@ -301,7 +412,7 @@ fun WordLookupBottomSheet(
                             }
                         } else {
                             Button(
-                                onClick = { onRetry(state.word, state.sentence) },
+                                onClick = { onRetry(state.word, state.sentence, state.chapterIndex, state.blockIndex) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("lookup_retry_button")
@@ -325,6 +436,222 @@ fun WordLookupBottomSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+fun LineNoteEditorSheet(
+    target: LineNoteTarget,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+    onDelete: (Long) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var noteText by remember(target) { mutableStateOf(target.existingNote?.noteText.orEmpty()) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 22.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    Icons.Outlined.StickyNote2,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = if (target.existingNote == null) "Add Line Note" else "Edit Line Note",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            if (target.lineSnippet.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "“${target.lineSnippet}”",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = LiterataFamily,
+                            fontStyle = FontStyle.Italic
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = noteText,
+                onValueChange = { noteText = it },
+                label = { Text("Your note for this passage") },
+                minLines = 3,
+                maxLines = 6,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("line_note_input")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (target.existingNote != null) {
+                    TextButton(
+                        onClick = { onDelete(target.existingNote.id) },
+                        modifier = Modifier.testTag("delete_line_note_button")
+                    ) {
+                        Icon(
+                            Icons.Outlined.DeleteOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = { onSave(noteText) },
+                    modifier = Modifier.testTag("save_line_note_button")
+                ) {
+                    Text("Save Note")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BookNotesSheet(
+    notes: List<LineNoteEntity>,
+    isPdf: Boolean,
+    onDismiss: () -> Unit,
+    onJumpToNote: (LineNoteEntity) -> Unit,
+    onDeleteNote: (Long) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    Icons.Outlined.StickyNote2,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Book Notes (${notes.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            if (notes.isEmpty()) {
+                Text(
+                    text = "No notes in this book yet. Toggle the Note Mode button in the top bar (or hold a word and tap “Add Note on This Line”) to attach thoughts to any passage.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            } else {
+                notes.forEach { note ->
+                    Surface(
+                        onClick = {
+                            onDismiss()
+                            onJumpToNote(note)
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${if (isPdf) "Page" else "Chapter"} ${note.chapterIndex + 1}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                IconButton(
+                                    onClick = { onDeleteNote(note.id) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = "Delete note",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            if (note.lineSnippet.isNotBlank()) {
+                                Text(
+                                    text = "“${note.lineSnippet}”",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = LiterataFamily,
+                                        fontStyle = FontStyle.Italic
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = note.noteText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 fun ReaderAppearanceSheet(
     settings: ReaderSettings,
     fontManager: FontManager,
@@ -333,6 +660,7 @@ fun ReaderAppearanceSheet(
     onFontSizeChange: (Float) -> Unit,
     onLineHeightChange: (Float) -> Unit,
     onMarginChange: (Float) -> Unit,
+    onHighlightSavedWordsChange: (Boolean) -> Unit,
     onSelectFont: (String) -> Unit,
     onImportFont: (android.net.Uri) -> Unit,
     onDeleteCustomFont: (String) -> Unit
@@ -430,6 +758,31 @@ fun ReaderAppearanceSheet(
                         )
                     }
                 }
+            }
+
+            // Highlight saved words toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Highlight Saved Words",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Softly mark vocabulary words throughout every book",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.highlightSavedWords,
+                    onCheckedChange = onHighlightSavedWordsChange,
+                    modifier = Modifier.testTag("highlight_saved_words_switch")
+                )
             }
 
             // Sliders

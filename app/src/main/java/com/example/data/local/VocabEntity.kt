@@ -13,7 +13,8 @@ data class VocabEntity(
     val word: String,
     val normalizedWord: String,
     val partOfSpeech: String,
-    val englishMeaning: String,
+    val englishMeaning: String, // Contextual meaning (backward compatible with v1)
+    val generalMeaning: String = "", // Standalone dictionary meaning
     val hindiMeaning: String = "",
     val contextNote: String = "",
     val sourceSentence: String,

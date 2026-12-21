@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.backup.BackupFolderManager
 import com.example.data.local.VocabEntity
 import com.example.data.repository.VocabRepository
 import com.example.reader.VocabExporter
@@ -20,7 +21,8 @@ import kotlinx.coroutines.withContext
 enum class PracticeMode {
     NONE,
     FLASHCARDS,
-    FILL_BLANK
+    FILL_BLANK,
+    AI_COACH
 }
 
 enum class ExportFormat(val extension: String, val mimeType: String, val label: String) {
@@ -33,7 +35,7 @@ data class VocabUiState(
     val allItems: List<VocabEntity> = emptyList(),
     val filteredItems: List<VocabEntity> = emptyList(),
     val bookTitles: List<String> = emptyList(),
-    val selectedBook: String? = null, // null = All Books
+    val selectedBook: String? = null,
     val searchQuery: String = "",
     val masteredCount: Int = 0,
     val learningCount: Int = 0,
@@ -43,7 +45,8 @@ data class VocabUiState(
 )
 
 class VocabViewModel(
-    private val vocabRepository: VocabRepository
+    private val vocabRepository: VocabRepository,
+    private val backupManager: BackupFolderManager
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -67,6 +70,7 @@ class VocabViewModel(
             val matchesQuery = q.isEmpty() ||
                 entry.word.lowercase().contains(q) ||
                 entry.englishMeaning.lowercase().contains(q) ||
+                entry.generalMeaning.lowercase().contains(q) ||
                 entry.hindiMeaning.lowercase().contains(q) ||
                 entry.sourceSentence.lowercase().contains(q)
             matchesBook && matchesQuery
@@ -109,12 +113,14 @@ class VocabViewModel(
     fun setMastery(id: Long, masteryLevel: Int) {
         viewModelScope.launch {
             vocabRepository.setMastery(id, masteryLevel)
+            backupManager.scheduleAutoBackup()
         }
     }
 
     fun deleteWord(entry: VocabEntity) {
         viewModelScope.launch {
             vocabRepository.deleteById(entry.id)
+            backupManager.scheduleAutoBackup()
             _lastDeleted.value = entry
             _statusMessage.value = "Removed \"${entry.word}\""
         }
@@ -125,6 +131,7 @@ class VocabViewModel(
         _lastDeleted.value = null
         viewModelScope.launch {
             vocabRepository.restoreVocab(entry)
+            backupManager.scheduleAutoBackup()
             _statusMessage.value = "Restored \"${entry.word}\""
         }
     }
@@ -159,11 +166,12 @@ class VocabViewModel(
     }
 
     class Factory(
-        private val vocabRepository: VocabRepository
+        private val vocabRepository: VocabRepository,
+        private val backupManager: BackupFolderManager
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return VocabViewModel(vocabRepository) as T
+            return VocabViewModel(vocabRepository, backupManager) as T
         }
     }
 }

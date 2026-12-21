@@ -38,8 +38,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.NavigateBefore
 import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FormatListBulleted
 import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -83,10 +85,12 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.LineNoteEntity
 import com.example.reader.ReaderBlock
 import com.example.reader.TappedWordContext
 import com.example.reader.WordContextExtractor
@@ -100,8 +104,8 @@ import kotlinx.coroutines.launch
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-private const val HOLD_TO_DEFINE_MS = 1000L
-private const val HOLD_VISUAL_DELAY_MS = 120L
+private const val HOLD_VISUAL_DELAY_MS = 110L
+private val WORD_TOKEN_REGEX = Regex("[A-Za-z][A-Za-z'’-]*")
 
 private data class HoldProgressIndicatorState(
     val word: String,
@@ -118,9 +122,17 @@ fun ReaderScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val settings by viewModel.readerSettings.collectAsStateWithLifecycle()
+    val savedWords by viewModel.savedWordsSet.collectAsStateWithLifecycle()
+    val notesForBook by viewModel.notesForBook.collectAsStateWithLifecycle()
+    val notesByBlockKey by viewModel.notesByBlockKey.collectAsStateWithLifecycle()
     val palette = settings.themeMode.toPalette()
     val fontFamily = remember(settings.selectedFontKey, settings.customFonts) {
         viewModel.fontManager.resolveFontFamily(settings.selectedFontKey)
+    }
+    val holdDurationMs = settings.holdToDefineMs.toLong()
+    val holdLabel = remember(holdDurationMs) {
+        if (holdDurationMs % 1000L == 0L) "${holdDurationMs / 1000L}s"
+        else String.format("%.1fs", holdDurationMs / 1000f)
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -140,9 +152,14 @@ fun ReaderScreen(
 
     BackHandler {
         when {
+            state.editingNoteTarget != null -> viewModel.dismissLineNoteEditor()
+            state.showBookNotesSheet -> viewModel.closeBookNotesSheet()
             state.showContentsSheet -> viewModel.closeContentsSheet()
             state.showAppearanceSheet -> viewModel.setAppearanceSheetVisible(false)
-            else -> onBack()
+            else -> {
+                viewModel.flushPositionNow()
+                onBack()
+            }
         }
     }
 
@@ -348,7 +365,8 @@ fun ReaderScreen(
                         itemsIndexed(
                             items = currentChapter.blocks,
                             key = { idx, _ -> "${currentChapter.index}_$idx" }
-                        ) { _, block ->
+                        ) { blockIdx, block ->
+                            val blockNote = notesByBlockKey[currentChapter.index to blockIdx]
                             ReaderBlockItem(
                                 block = block,
                                 fontFamily = fontFamily,
@@ -360,7 +378,15 @@ fun ReaderScreen(
                                 accentColor = palette.accent,
                                 quoteBarColor = palette.quoteBar,
                                 dividerColor = palette.divider,
-                                onWordHeld = viewModel::onWordHeldForLookup,
+                                savedWords = savedWords,
+                                highlightSavedWords = settings.highlightSavedWords,
+                                holdDurationMs = holdDurationMs,
+                                noteModeEnabled = state.noteModeEnabled,
+                                existingNote = blockNote,
+                                onTapForNote = { snippet ->
+                                    viewModel.openLineNoteEditor(currentChapter.index, blockIdx, snippet)
+                                },
+                                onWordHeld = { ctx -> viewModel.onWordHeldForLookup(ctx, blockIdx) },
                                 onToggleChrome = viewModel::toggleChrome,
                                 onHoldProgressChanged = { holdIndicator = it }
                             )
@@ -489,7 +515,10 @@ fun ReaderScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
-                            onClick = onBack,
+                            onClick = {
+                                viewModel.flushPositionNow()
+                                onBack()
+                            },
                             modifier = Modifier.testTag("reader_back_button")
                         ) {
                             Icon(
@@ -557,6 +586,28 @@ fun ReaderScreen(
                                     )
                                 }
                             }
+                        }
+
+                        IconButton(
+                            onClick = { viewModel.toggleNoteMode() },
+                            modifier = Modifier.testTag("reader_note_mode_button")
+                        ) {
+                            Icon(
+                                Icons.Outlined.EditNote,
+                                contentDescription = if (state.noteModeEnabled) "Exit note mode" else "Add line note",
+                                tint = if (state.noteModeEnabled) palette.accent else palette.text
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { viewModel.openBookNotesSheet() },
+                            modifier = Modifier.testTag("reader_book_notes_button")
+                        ) {
+                            Icon(
+                                Icons.Outlined.StickyNote2,
+                                contentDescription = "Book notes (${notesForBook.size})",
+                                tint = if (notesForBook.isNotEmpty()) palette.accent else palette.text
+                            )
                         }
 
                         IconButton(
@@ -692,9 +743,9 @@ fun ReaderScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "Hold any word 1s to define",
+                                    text = if (state.noteModeEnabled) "Note mode ON — tap a line to annotate" else "Hold any word $holdLabel to define",
                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                    color = palette.muted,
+                                    color = if (state.noteModeEnabled) palette.accent else palette.muted,
                                     maxLines = 1
                                 )
                             }
@@ -747,18 +798,45 @@ fun ReaderScreen(
             onFontSizeChange = viewModel::setFontSize,
             onLineHeightChange = viewModel::setLineHeight,
             onMarginChange = viewModel::setHorizontalMargin,
+            onHighlightSavedWordsChange = viewModel::setHighlightSavedWords,
             onSelectFont = viewModel::setSelectedFont,
             onImportFont = viewModel::importCustomFont,
             onDeleteCustomFont = viewModel::deleteCustomFont
         )
     }
 
+    if (state.showBookNotesSheet) {
+        BookNotesSheet(
+            notes = notesForBook,
+            isPdf = isPdf,
+            onDismiss = viewModel::closeBookNotesSheet,
+            onJumpToNote = { note -> viewModel.goToChapter(note.chapterIndex, note.blockIndex) },
+            onDeleteNote = viewModel::deleteLineNote
+        )
+    }
+
+    state.editingNoteTarget?.let { target ->
+        LineNoteEditorSheet(
+            target = target,
+            onDismiss = viewModel::dismissLineNoteEditor,
+            onSave = viewModel::saveLineNote,
+            onDelete = viewModel::deleteLineNote
+        )
+    }
+
     WordLookupBottomSheet(
         state = state.lookupState,
         onDismiss = viewModel::dismissLookupSheet,
-        onRedefine = viewModel::redefineWithGroq,
+        onRedefine = { word, sentence, existingId, chIdx, blkIdx ->
+            viewModel.redefineWithGroq(word, sentence, existingId, chIdx, blkIdx)
+        },
         onUndoDelete = viewModel::undoSavedWord,
-        onRetry = { word, sentence -> viewModel.redefineWithGroq(word, sentence, null) },
+        onRetry = { word, sentence, chIdx, blkIdx ->
+            viewModel.redefineWithGroq(word, sentence, null, chIdx, blkIdx)
+        },
+        onAddNoteOnLine = { chIdx, blkIdx, snippet ->
+            viewModel.openLineNoteEditor(chIdx, blkIdx, snippet)
+        },
         onOpenSettings = onOpenSettings
     )
 }
@@ -775,110 +853,64 @@ private fun ReaderBlockItem(
     accentColor: Color,
     quoteBarColor: Color,
     dividerColor: Color,
+    savedWords: Set<String>,
+    highlightSavedWords: Boolean,
+    holdDurationMs: Long,
+    noteModeEnabled: Boolean,
+    existingNote: LineNoteEntity?,
+    onTapForNote: (String) -> Unit,
     onWordHeld: (TappedWordContext) -> Unit,
     onToggleChrome: () -> Unit,
     onHoldProgressChanged: (HoldProgressIndicatorState?) -> Unit
 ) {
-    when (block) {
-        is ReaderBlock.Heading -> {
-            val scale = when (block.level) {
-                1 -> 1.55f
-                2 -> 1.28f
-                3 -> 1.12f
-                else -> 1.04f
-            }
-            val topPad = if (block.level <= 2) 10.dp else 4.dp
-            HoldToDefineText(
-                annotated = block.text,
-                plainText = block.plainText,
-                style = TextStyle(
-                    fontFamily = fontFamily,
-                    fontSize = (fontSizeSp * scale).sp,
-                    lineHeight = (fontSizeSp * scale * 1.28f).sp,
-                    fontWeight = FontWeight.Bold,
-                    color = textColor
-                ),
-                highlightColor = accentColor.copy(alpha = 0.24f),
-                onWordHeld = onWordHeld,
-                onToggleChrome = onToggleChrome,
-                onHoldProgressChanged = onHoldProgressChanged,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = topPad)
-            )
-        }
+    val blockSnippet = when (block) {
+        is ReaderBlock.Heading -> block.plainText
+        is ReaderBlock.Paragraph -> block.plainText
+        is ReaderBlock.Quote -> block.plainText
+        is ReaderBlock.ListItem -> block.plainText
+        else -> ""
+    }
+    val onTapBlock: () -> Unit = if (noteModeEnabled && blockSnippet.isNotBlank()) {
+        { onTapForNote(blockSnippet) }
+    } else {
+        onToggleChrome
+    }
 
-        is ReaderBlock.Paragraph -> {
-            HoldToDefineText(
-                annotated = block.text,
-                plainText = block.plainText,
-                style = TextStyle(
-                    fontFamily = fontFamily,
-                    fontSize = fontSizeSp.sp,
-                    lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
-                    color = textColor
-                ),
-                highlightColor = accentColor.copy(alpha = 0.24f),
-                onWordHeld = onWordHeld,
-                onToggleChrome = onToggleChrome,
-                onHoldProgressChanged = onHoldProgressChanged,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-
-        is ReaderBlock.Quote -> {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(surfaceColor.copy(alpha = 0.65f))
-                    .padding(start = 12.dp, top = 12.dp, bottom = 12.dp, end = 14.dp)
-            ) {
-                Box(
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        when (block) {
+            is ReaderBlock.Heading -> {
+                val scale = when (block.level) {
+                    1 -> 1.55f
+                    2 -> 1.28f
+                    3 -> 1.12f
+                    else -> 1.04f
+                }
+                val topPad = if (block.level <= 2) 10.dp else 4.dp
+                HoldToDefineText(
+                    annotated = block.text,
+                    plainText = block.plainText,
+                    style = TextStyle(
+                        fontFamily = fontFamily,
+                        fontSize = (fontSizeSp * scale).sp,
+                        lineHeight = (fontSizeSp * scale * 1.28f).sp,
+                        fontWeight = FontWeight.Bold,
+                        color = textColor
+                    ),
+                    highlightColor = accentColor.copy(alpha = 0.24f),
+                    savedHighlightColor = accentColor.copy(alpha = 0.14f),
+                    savedWords = savedWords,
+                    highlightSavedWords = highlightSavedWords,
+                    holdDurationMs = holdDurationMs,
+                    onWordHeld = onWordHeld,
+                    onToggleChrome = onTapBlock,
+                    onHoldProgressChanged = onHoldProgressChanged,
                     modifier = Modifier
-                        .width(3.dp)
-                        .height(36.dp)
-                        .background(quoteBarColor, RoundedCornerShape(2.dp))
-                        .align(Alignment.CenterVertically)
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                HoldToDefineText(
-                    annotated = block.text,
-                    plainText = block.plainText,
-                    style = TextStyle(
-                        fontFamily = fontFamily,
-                        fontSize = (fontSizeSp * 0.96f).sp,
-                        lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
-                        fontStyle = FontStyle.Italic,
-                        color = mutedColor
-                    ),
-                    highlightColor = accentColor.copy(alpha = 0.24f),
-                    onWordHeld = onWordHeld,
-                    onToggleChrome = onToggleChrome,
-                    onHoldProgressChanged = onHoldProgressChanged,
-                    modifier = Modifier.weight(1f)
+                        .fillMaxWidth()
+                        .padding(top = topPad)
                 )
             }
-        }
 
-        is ReaderBlock.ListItem -> {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 6.dp),
-                verticalAlignment = Alignment.Top
-            ) {
-                Text(
-                    text = block.marker,
-                    style = TextStyle(
-                        fontFamily = fontFamily,
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = quoteBarColor
-                    ),
-                    modifier = Modifier.padding(end = 10.dp)
-                )
+            is ReaderBlock.Paragraph -> {
                 HoldToDefineText(
                     annotated = block.text,
                     plainText = block.plainText,
@@ -889,38 +921,152 @@ private fun ReaderBlockItem(
                         color = textColor
                     ),
                     highlightColor = accentColor.copy(alpha = 0.24f),
+                    savedHighlightColor = accentColor.copy(alpha = 0.14f),
+                    savedWords = savedWords,
+                    highlightSavedWords = highlightSavedWords,
+                    holdDurationMs = holdDurationMs,
                     onWordHeld = onWordHeld,
-                    onToggleChrome = onToggleChrome,
+                    onToggleChrome = onTapBlock,
                     onHoldProgressChanged = onHoldProgressChanged,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            is ReaderBlock.Quote -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(surfaceColor.copy(alpha = 0.65f))
+                        .padding(start = 12.dp, top = 12.dp, bottom = 12.dp, end = 14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(36.dp)
+                            .background(quoteBarColor, RoundedCornerShape(2.dp))
+                            .align(Alignment.CenterVertically)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    HoldToDefineText(
+                        annotated = block.text,
+                        plainText = block.plainText,
+                        style = TextStyle(
+                            fontFamily = fontFamily,
+                            fontSize = (fontSizeSp * 0.96f).sp,
+                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                            fontStyle = FontStyle.Italic,
+                            color = mutedColor
+                        ),
+                        highlightColor = accentColor.copy(alpha = 0.24f),
+                        savedHighlightColor = accentColor.copy(alpha = 0.14f),
+                        savedWords = savedWords,
+                        highlightSavedWords = highlightSavedWords,
+                        holdDurationMs = holdDurationMs,
+                        onWordHeld = onWordHeld,
+                        onToggleChrome = onTapBlock,
+                        onHoldProgressChanged = onHoldProgressChanged,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            is ReaderBlock.ListItem -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Text(
+                        text = block.marker,
+                        style = TextStyle(
+                            fontFamily = fontFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = quoteBarColor
+                        ),
+                        modifier = Modifier.padding(end = 10.dp)
+                    )
+                    HoldToDefineText(
+                        annotated = block.text,
+                        plainText = block.plainText,
+                        style = TextStyle(
+                            fontFamily = fontFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                            color = textColor
+                        ),
+                        highlightColor = accentColor.copy(alpha = 0.24f),
+                        savedHighlightColor = accentColor.copy(alpha = 0.14f),
+                        savedWords = savedWords,
+                        highlightSavedWords = highlightSavedWords,
+                        holdDurationMs = holdDurationMs,
+                        onWordHeld = onWordHeld,
+                        onToggleChrome = onTapBlock,
+                        onHoldProgressChanged = onHoldProgressChanged,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            is ReaderBlock.CodeBlock -> {
+                Surface(
+                    color = surfaceColor,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = block.code,
+                        style = TextStyle(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = (fontSizeSp * 0.8f).coerceAtLeast(12f).sp,
+                            lineHeight = (fontSizeSp * 1.25f).sp,
+                            color = textColor
+                        ),
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+
+            ReaderBlock.Divider -> {
+                HorizontalDivider(
+                    color = dividerColor,
+                    modifier = Modifier.padding(vertical = 8.dp)
                 )
             }
         }
 
-        is ReaderBlock.CodeBlock -> {
+        if (existingNote != null) {
             Surface(
-                color = surfaceColor,
+                onClick = { onTapForNote(blockSnippet) },
                 shape = RoundedCornerShape(10.dp),
+                color = accentColor.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.30f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = block.code,
-                    style = TextStyle(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = (fontSizeSp * 0.8f).coerceAtLeast(12f).sp,
-                        lineHeight = (fontSizeSp * 1.25f).sp,
-                        color = textColor
-                    ),
-                    modifier = Modifier.padding(14.dp)
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.StickyNote2,
+                        contentDescription = "Saved note",
+                        tint = accentColor,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = existingNote.noteText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = textColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
-        }
-
-        ReaderBlock.Divider -> {
-            HorizontalDivider(
-                color = dividerColor,
-                modifier = Modifier.padding(vertical = 8.dp)
-            )
         }
     }
 }
@@ -931,6 +1077,10 @@ private fun HoldToDefineText(
     plainText: String,
     style: TextStyle,
     highlightColor: Color,
+    savedHighlightColor: Color,
+    savedWords: Set<String>,
+    highlightSavedWords: Boolean,
+    holdDurationMs: Long,
     onWordHeld: (TappedWordContext) -> Unit,
     onToggleChrome: () -> Unit,
     onHoldProgressChanged: (HoldProgressIndicatorState?) -> Unit,
@@ -942,17 +1092,48 @@ private fun HoldToDefineText(
     val viewConfig = LocalViewConfiguration.current
     val scope = rememberCoroutineScope()
 
-    val displayedText = remember(annotated, highlightedRange, highlightColor) {
-        val range = highlightedRange
-        if (range == null || range.first < 0 || range.last >= annotated.length) {
+    val baseAnnotated = remember(annotated, plainText, savedWords, highlightSavedWords, savedHighlightColor) {
+        if (!highlightSavedWords || savedWords.isEmpty() || plainText.isBlank()) {
             annotated
         } else {
+            val matches = WORD_TOKEN_REGEX.findAll(plainText)
+                .filter { savedWords.contains(it.value.lowercase().trim('\'', '’', '-')) }
+                .toList()
+            if (matches.isEmpty()) {
+                annotated
+            } else {
+                buildAnnotatedString {
+                    append(annotated)
+                    matches.forEach { m ->
+                        val start = m.range.first.coerceAtLeast(0)
+                        val end = (m.range.last + 1).coerceAtMost(annotated.length)
+                        if (start < end) {
+                            addStyle(
+                                SpanStyle(
+                                    background = savedHighlightColor,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                start,
+                                end
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val displayedText = remember(baseAnnotated, highlightedRange, highlightColor) {
+        val range = highlightedRange
+        if (range == null || range.first < 0 || range.last >= baseAnnotated.length) {
+            baseAnnotated
+        } else {
             buildAnnotatedString {
-                append(annotated)
+                append(baseAnnotated)
                 addStyle(
                     SpanStyle(background = highlightColor),
                     range.first,
-                    (range.last + 1).coerceAtMost(annotated.length)
+                    (range.last + 1).coerceAtMost(baseAnnotated.length)
                 )
             }
         }
@@ -962,7 +1143,7 @@ private fun HoldToDefineText(
         text = displayedText,
         style = style,
         onTextLayout = { layoutResult = it },
-        modifier = modifier.pointerInput(plainText) {
+        modifier = modifier.pointerInput(plainText, holdDurationMs, onToggleChrome) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val downPos = down.position
@@ -982,6 +1163,7 @@ private fun HoldToDefineText(
                 var holdTriggered = false
                 var movedBeyondSlop = false
                 var holdJob: Job? = null
+                val visualDelayMs = HOLD_VISUAL_DELAY_MS.coerceAtMost(holdDurationMs / 3L)
 
                 if (wordCtx != null) {
                     holdJob = scope.launch {
@@ -989,10 +1171,10 @@ private fun HoldToDefineText(
                         while (!movedBeyondSlop && !holdTriggered) {
                             val nowNanos = withFrameNanos { it }
                             val elapsedMs = (nowNanos - startNanos) / 1_000_000L
-                            if (elapsedMs >= HOLD_VISUAL_DELAY_MS) {
+                            if (elapsedMs >= visualDelayMs) {
                                 highlightedRange = wordCtx.startIndex until wordCtx.endIndex
-                                val frac = ((elapsedMs - HOLD_VISUAL_DELAY_MS).toFloat() /
-                                    (HOLD_TO_DEFINE_MS - HOLD_VISUAL_DELAY_MS).toFloat()).coerceIn(0f, 1f)
+                                val denom = (holdDurationMs - visualDelayMs).coerceAtLeast(1L).toFloat()
+                                val frac = ((elapsedMs - visualDelayMs).toFloat() / denom).coerceIn(0f, 1f)
                                 onHoldProgressChanged(
                                     HoldProgressIndicatorState(
                                         word = wordCtx.cleanedWord,
@@ -1000,7 +1182,7 @@ private fun HoldToDefineText(
                                     )
                                 )
                             }
-                            if (elapsedMs >= HOLD_TO_DEFINE_MS) {
+                            if (elapsedMs >= holdDurationMs) {
                                 holdTriggered = true
                                 highlightedRange = null
                                 onHoldProgressChanged(null)
@@ -1020,7 +1202,6 @@ private fun HoldToDefineText(
                             if (holdTriggered) {
                                 change?.consume()
                             } else if (!movedBeyondSlop) {
-                                // Clean quick tap toggles top/bottom toolbars!
                                 onToggleChrome()
                             }
                             break

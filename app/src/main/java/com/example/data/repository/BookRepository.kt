@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import com.example.data.local.BookDao
 import com.example.data.local.BookEntity
 import com.example.data.local.PreferencesManager
+import com.example.reader.BookCacheStore
 import com.example.reader.EpubParser
 import com.example.reader.MarkdownParser
 import com.example.reader.ParsedBook
@@ -24,8 +25,19 @@ class BookRepository(
 ) {
     val allBooks: Flow<List<BookEntity>> = bookDao.observeAllBooks()
 
+    private val cacheStore = BookCacheStore(context)
+    private val bookMetaCache = java.util.concurrent.ConcurrentHashMap<Long, BookEntity>()
+
     private val booksDir: File
         get() = File(context.filesDir, "books").apply { if (!exists()) mkdirs() }
+
+    /**
+     * Synchronous check of the RAM LRU cache so ReaderScreen can render frame 0
+     * with zero loading spinner when reopening a book.
+     */
+    fun getCachedBookSync(bookId: Long): ParsedBook? = cacheStore.getFromMemory(bookId)
+
+    fun getCachedMetaSync(bookId: Long): BookEntity? = bookMetaCache[bookId]
 
     suspend fun ensureSampleBookSeeded() = withContext(Dispatchers.IO) {
         if (preferences.getSampleSeeded()) return@withContext
@@ -34,7 +46,7 @@ class BookRepository(
             val sampleFile = File(booksDir, SampleGuideContent.FILE_NAME)
             sampleFile.writeText(SampleGuideContent.MARKDOWN, Charsets.UTF_8)
             val parsed = MarkdownParser.parseFile(sampleFile, SampleGuideContent.TITLE)
-            bookDao.insertBook(
+            val id = bookDao.insertBook(
                 BookEntity(
                     title = SampleGuideContent.TITLE,
                     author = SampleGuideContent.AUTHOR,
@@ -50,6 +62,7 @@ class BookRepository(
                     lastOpenedAt = System.currentTimeMillis()
                 )
             )
+            cacheStore.writeToDisk(id, sampleFile, parsed)
         }
         preferences.setSampleSeeded(true)
     }
@@ -83,11 +96,7 @@ class BookRepository(
 
             val fallbackTitle = displayName.substringBeforeLast('.').ifBlank { "Untitled Book" }
             val parsed = runCatching {
-                when (format) {
-                    "EPUB" -> EpubParser.parseFile(destFile, fallbackTitle)
-                    "PDF" -> PdfParser.parseFile(destFile, fallbackTitle)
-                    else -> MarkdownParser.parseFile(destFile, fallbackTitle)
-                }
+                parseSourceFile(destFile, format, fallbackTitle)
             }.getOrElse { error ->
                 destFile.delete()
                 throw IllegalStateException("Could not parse $format file: ${error.localizedMessage ?: "invalid file"}")
@@ -104,24 +113,112 @@ class BookRepository(
                 lastOpenedAt = System.currentTimeMillis()
             )
             val insertedId = bookDao.insertBook(entity)
-            entity.copy(id = insertedId)
+            val saved = entity.copy(id = insertedId)
+            bookMetaCache[insertedId] = saved
+            // Pre-warm RAM + disk cache immediately so even the first open is instant!
+            cacheStore.writeToDisk(insertedId, destFile, parsed)
+            saved
         }
     }
 
     suspend fun loadParsedBook(book: BookEntity): Result<ParsedBook> = withContext(Dispatchers.IO) {
         runCatching {
+            // 1. RAM cache (0ms instant)
+            cacheStore.getFromMemory(book.id)?.let { return@runCatching it }
+
             val file = File(book.filePath)
             require(file.exists()) { "Book file is missing from local storage." }
-            when (book.format.uppercase()) {
-                "EPUB" -> EpubParser.parseFile(file, book.title)
-                "PDF" -> PdfParser.parseFile(file, book.title)
-                else -> MarkdownParser.parseFile(file, book.title)
-            }
+
+            // 2. Persistent disk cache (skips PDFBox / Zip / Jsoup re-parsing across app restarts!)
+            cacheStore.readFromDisk(book.id, file)?.let { return@runCatching it }
+
+            // 3. Parse once and save to cache forever (until source file changes or book is deleted)
+            val parsed = parseSourceFile(file, book.format, book.title)
+            cacheStore.writeToDisk(book.id, file, parsed)
+            parsed
+        }
+    }
+
+    private fun parseSourceFile(file: File, format: String, fallbackTitle: String): ParsedBook {
+        return when (format.uppercase()) {
+            "EPUB" -> EpubParser.parseFile(file, fallbackTitle)
+            "PDF" -> PdfParser.parseFile(file, fallbackTitle)
+            else -> MarkdownParser.parseFile(file, fallbackTitle)
         }
     }
 
     suspend fun getBookById(bookId: Long): BookEntity? = withContext(Dispatchers.IO) {
-        bookDao.getBookById(bookId)
+        bookDao.getBookById(bookId)?.also { bookMetaCache[bookId] = it }
+    }
+
+    suspend fun getAllBooksOnce(): List<BookEntity> = withContext(Dispatchers.IO) {
+        bookDao.getAllBooksOnce()
+    }
+
+    suspend fun restoreBookFromBackup(
+        title: String,
+        author: String,
+        format: String,
+        fileName: String,
+        chapterCount: Int,
+        lastChapterIndex: Int,
+        lastPageIndex: Int,
+        lastScrollOffset: Int,
+        progressPercent: Int,
+        lastOpenedAt: Long,
+        addedAt: Long,
+        copyContent: (File) -> Unit
+    ): BookEntity = withContext(Dispatchers.IO) {
+        val existingBooks = bookDao.getAllBooksOnce()
+        val existing = existingBooks.firstOrNull {
+            it.title.equals(title, ignoreCase = true) && it.format.equals(format, ignoreCase = true)
+        }
+        if (existing != null) {
+            val file = File(existing.filePath)
+            if (!file.exists()) {
+                copyContent(file)
+            }
+            if (lastOpenedAt > existing.lastOpenedAt || progressPercent > existing.progressPercent) {
+                bookDao.updateReadingPosition(
+                    bookId = existing.id,
+                    chapterIndex = lastChapterIndex,
+                    pageIndex = lastPageIndex,
+                    scrollOffset = lastScrollOffset,
+                    progressPercent = progressPercent.coerceIn(0, 100),
+                    chapterCount = chapterCount.coerceAtLeast(1),
+                    lastOpenedAt = lastOpenedAt
+                )
+            }
+            val updated = bookDao.getBookById(existing.id) ?: existing
+            bookMetaCache[updated.id] = updated
+            return@withContext updated
+        }
+
+        val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank {
+            "restored_${System.currentTimeMillis()}.${format.lowercase()}"
+        }
+        val destFile = File(booksDir, safeName)
+        copyContent(destFile)
+
+        val entity = BookEntity(
+            title = title.ifBlank { safeName.substringBeforeLast('.') },
+            author = author,
+            format = format.uppercase(),
+            filePath = destFile.absolutePath,
+            sourceUri = "",
+            fileSizeBytes = destFile.length(),
+            chapterCount = chapterCount.coerceAtLeast(1),
+            lastChapterIndex = lastChapterIndex,
+            lastPageIndex = lastPageIndex,
+            lastScrollOffset = lastScrollOffset,
+            progressPercent = progressPercent.coerceIn(0, 100),
+            lastOpenedAt = lastOpenedAt,
+            addedAt = addedAt
+        )
+        val newId = bookDao.insertBook(entity)
+        val saved = entity.copy(id = newId)
+        bookMetaCache[newId] = saved
+        saved
     }
 
     suspend fun saveReadingPosition(
@@ -132,24 +229,42 @@ class BookRepository(
         progressPercent: Int,
         chapterCount: Int
     ) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val safeProgress = progressPercent.coerceIn(0, 100)
+        val safeCount = chapterCount.coerceAtLeast(1)
+        bookMetaCache[bookId]?.let { existing ->
+            bookMetaCache[bookId] = existing.copy(
+                lastChapterIndex = chapterIndex,
+                lastPageIndex = pageIndex,
+                lastScrollOffset = scrollOffset,
+                progressPercent = safeProgress,
+                chapterCount = safeCount,
+                lastOpenedAt = now
+            )
+        }
         bookDao.updateReadingPosition(
             bookId = bookId,
             chapterIndex = chapterIndex,
             pageIndex = pageIndex,
             scrollOffset = scrollOffset,
-            progressPercent = progressPercent.coerceIn(0, 100),
-            chapterCount = chapterCount.coerceAtLeast(1),
-            lastOpenedAt = System.currentTimeMillis()
+            progressPercent = safeProgress,
+            chapterCount = safeCount,
+            lastOpenedAt = now
         )
     }
 
     suspend fun touchLastOpened(bookId: Long) = withContext(Dispatchers.IO) {
-        bookDao.touchLastOpened(bookId, System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        bookMetaCache[bookId]?.let { bookMetaCache[bookId] = it.copy(lastOpenedAt = now) }
+        bookDao.touchLastOpened(bookId, now)
     }
 
     suspend fun deleteBook(book: BookEntity) = withContext(Dispatchers.IO) {
         // Intentionally keeps all saved vocabulary words from this book!
         bookDao.deleteBookById(book.id)
+        bookMetaCache.remove(book.id)
+        cacheStore.remove(book.id)
+        preferences.removeBookState(book.id)
         runCatching {
             val file = File(book.filePath)
             if (file.exists() && file.parentFile?.absolutePath == booksDir.absolutePath) {
