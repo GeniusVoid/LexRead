@@ -54,6 +54,15 @@ data class BackupSettings(
     val lastBackupAt: Long = 0L
 )
 
+data class SavedPracticeSession(
+    val mode: String, // "FLASHCARDS" or "FILL_BLANK"
+    val wordIds: List<Long>,
+    val currentIndex: Int,
+    val missedIds: List<Long>,
+    val label: String = "",
+    val updatedAt: Long = 0L
+)
+
 data class GroqSettings(
     val apiKey: String = "", // Legacy primary key mirrored from apiKeys.firstOrNull()
     val apiKeys: List<String> = emptyList(),
@@ -122,6 +131,9 @@ class PreferencesManager(private val context: Context) {
         val BACKUP_PROMPT_SHOWN = booleanPreferencesKey("backup_prompt_shown")
         val BACKUP_INCLUDE_KEYS = booleanPreferencesKey("backup_include_keys")
         val BACKUP_LAST_AT = longPreferencesKey("backup_last_at")
+        val PRACTICE_BATCH_SIZE = intPreferencesKey("practice_batch_size")
+        val SAVED_PRACTICE_SESSION_JSON = stringPreferencesKey("saved_practice_session_json")
+        val FLASHCARD_REQUEUE_MISSED = booleanPreferencesKey("flashcard_requeue_missed")
     }
 
     val readerSettings: Flow<ReaderSettings> = context.lexReadDataStore.data.map { prefs ->
@@ -170,6 +182,18 @@ class PreferencesManager(private val context: Context) {
             includeApiKeysInBackup = prefs[Keys.BACKUP_INCLUDE_KEYS] ?: true,
             lastBackupAt = prefs[Keys.BACKUP_LAST_AT] ?: 0L
         )
+    }
+
+    val practiceBatchSize: Flow<Int> = context.lexReadDataStore.data.map { prefs ->
+        prefs[Keys.PRACTICE_BATCH_SIZE] ?: 20
+    }
+
+    val flashcardRequeueMissed: Flow<Boolean> = context.lexReadDataStore.data.map { prefs ->
+        prefs[Keys.FLASHCARD_REQUEUE_MISSED] ?: false
+    }
+
+    val savedPracticeSession: Flow<SavedPracticeSession?> = context.lexReadDataStore.data.map { prefs ->
+        parseSavedSession(prefs[Keys.SAVED_PRACTICE_SESSION_JSON])
     }
 
     suspend fun getSampleSeeded(): Boolean {
@@ -361,6 +385,30 @@ class PreferencesManager(private val context: Context) {
         context.lexReadDataStore.edit { it[Keys.BACKUP_LAST_AT] = timestamp }
     }
 
+    suspend fun setPracticeBatchSize(size: Int) {
+        context.lexReadDataStore.edit { it[Keys.PRACTICE_BATCH_SIZE] = size }
+    }
+
+    suspend fun setFlashcardRequeueMissed(enabled: Boolean) {
+        context.lexReadDataStore.edit { it[Keys.FLASHCARD_REQUEUE_MISSED] = enabled }
+    }
+
+    suspend fun savePracticeSession(session: SavedPracticeSession) {
+        val obj = JSONObject().apply {
+            put("mode", session.mode)
+            put("currentIndex", session.currentIndex)
+            put("label", session.label)
+            put("updatedAt", session.updatedAt)
+            put("wordIds", JSONArray().apply { session.wordIds.forEach { put(it) } })
+            put("missedIds", JSONArray().apply { session.missedIds.forEach { put(it) } })
+        }
+        context.lexReadDataStore.edit { it[Keys.SAVED_PRACTICE_SESSION_JSON] = obj.toString() }
+    }
+
+    suspend fun clearPracticeSession() {
+        context.lexReadDataStore.edit { it.remove(Keys.SAVED_PRACTICE_SESSION_JSON) }
+    }
+
     suspend fun exportSettingsJson(includeApiKeys: Boolean): JSONObject {
         val reader = readerSettings.first()
         val groq = groqSettings.first()
@@ -494,5 +542,33 @@ class PreferencesManager(private val context: Context) {
                 }
             }
         }.getOrDefault(emptyList())
+    }
+
+    private fun parseSavedSession(json: String?): SavedPracticeSession? {
+        if (json.isNullOrBlank()) return null
+        return runCatching {
+            val obj = JSONObject(json)
+            val mode = obj.optString("mode")
+            if (mode.isBlank()) return null
+            val wordArr = obj.optJSONArray("wordIds") ?: return null
+            val wordIds = buildList {
+                for (i in 0 until wordArr.length()) add(wordArr.optLong(i))
+            }.filter { it > 0L }
+            if (wordIds.isEmpty()) return null
+            val missedArr = obj.optJSONArray("missedIds")
+            val missedIds = if (missedArr != null) {
+                buildList {
+                    for (i in 0 until missedArr.length()) add(missedArr.optLong(i))
+                }.filter { it > 0L }
+            } else emptyList()
+            SavedPracticeSession(
+                mode = mode,
+                wordIds = wordIds,
+                currentIndex = obj.optInt("currentIndex", 0).coerceIn(0, wordIds.lastIndex),
+                missedIds = missedIds,
+                label = obj.optString("label", ""),
+                updatedAt = obj.optLong("updatedAt", 0L)
+            )
+        }.getOrNull()
     }
 }

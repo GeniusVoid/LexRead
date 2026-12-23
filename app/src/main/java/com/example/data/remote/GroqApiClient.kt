@@ -68,6 +68,13 @@ data class NuanceQuizResponse(
     val usedKeyIndex: Int = 0
 )
 
+data class AiVocabFilterResponse(
+    val matchedIds: List<Long>,
+    val summary: String,
+    val suggestedTag: String = "",
+    val usedKeyIndex: Int = 0
+)
+
 sealed class GroqResult<out T> {
     data class Success<T>(val data: T) : GroqResult<T>()
     data class Error(val message: String, val isMissingKey: Boolean = false) : GroqResult<Nothing>()
@@ -310,6 +317,50 @@ class GroqApiClient {
                 }
             }
             if (items.isEmpty()) null else NuanceQuizResponse(items, usedKeyIndex = keyIndex)
+        }
+    }
+
+    suspend fun filterVocabWithAi(
+        apiKeys: List<String>,
+        modelId: String,
+        query: String,
+        items: List<VocabEntity>
+    ): GroqResult<AiVocabFilterResponse> = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) {
+            return@withContext GroqResult.Success(AiVocabFilterResponse(emptyList(), "Your vocabulary vault is empty."))
+        }
+        val compactLimit = if (items.size > 250) 48 else 80
+        val catalog = items.take(500).joinToString("\n") { v ->
+            val meaning = v.generalMeaning.ifBlank { v.englishMeaning }.replace("\n", " ").take(compactLimit)
+            val tagPart = if (v.customTag.isNotBlank()) ",tag=${v.customTag}" else ""
+            val pinPart = if (v.isPinned) ",pinned" else ""
+            "${v.id}|${v.word}|${v.partOfSpeech}|$meaning|${v.bookTitle.take(24)}|${v.autoStatusLabel},lapses=${v.lapsesCount}$tagPart$pinPart"
+        }
+        val systemPrompt =
+            "You are a smart vocabulary search & study-deck curator. " +
+                "Given a user request and a pipe-delimited list of vocabulary entries (id|word|pos|meaning|book|status), " +
+                "select ONLY the IDs that genuinely match the request (semantic topic, tone, difficulty, part of speech, book, or learning status). " +
+                "If the user asks for a number (e.g. '10 words'), limit matched_ids to at most that number, prioritizing unlearned/struggling words. " +
+                "Respond ONLY with a valid JSON object: " +
+                "{\"matched_ids\": [1, 2], \"summary\": \"short 1-line explanation\", \"suggested_tag\": \"optional-short-tag\"}."
+        val userPrompt = "User request: \"$query\"\n\nVocabulary entries:\n$catalog"
+
+        executeChatJsonWithFailover(apiKeys, modelId, systemPrompt, userPrompt, 0.15) { json, keyIndex ->
+            val obj = extractJsonObject(json) ?: return@executeChatJsonWithFailover null
+            val validIds = items.map { it.id }.toSet()
+            val arr = obj.optJSONArray("matched_ids") ?: JSONArray()
+            val matched = buildList {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optLong(i, -1L)
+                    if (id in validIds && !contains(id)) add(id)
+                }
+            }
+            AiVocabFilterResponse(
+                matchedIds = matched,
+                summary = obj.optString("summary").trim().ifBlank { "Matched ${matched.size} words for \"$query\"" },
+                suggestedTag = obj.optString("suggested_tag").trim().take(24),
+                usedKeyIndex = keyIndex
+            )
         }
     }
 

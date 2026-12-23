@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [BookEntity::class, VocabEntity::class, LineNoteEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class LexReadDatabase : RoomDatabase() {
@@ -47,6 +47,17 @@ abstract class LexReadDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE vocabulary ADD COLUMN reviewCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE vocabulary ADD COLUMN lapsesCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE vocabulary ADD COLUMN lastReviewedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE vocabulary ADD COLUMN nextReviewAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE vocabulary ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE vocabulary ADD COLUMN customTag TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): LexReadDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -54,7 +65,7 @@ abstract class LexReadDatabase : RoomDatabase() {
                     LexReadDatabase::class.java,
                     "lexread_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

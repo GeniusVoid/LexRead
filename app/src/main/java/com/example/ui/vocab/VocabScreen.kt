@@ -4,9 +4,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,17 +26,29 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Label
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Quiz
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material.icons.outlined.Style
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,6 +57,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -54,6 +68,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -72,6 +87,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -92,7 +108,9 @@ fun VocabScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showExportMenu by remember { mutableStateOf(false) }
-    var pendingExportFormat by remember { mutableStateOf<ExportFormat?>(null) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var tagDialogIds by remember { mutableStateOf<Set<Long>?>(null) }
+    var tagDialogInitial by remember { mutableStateOf("") }
 
     val csvLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")
@@ -121,43 +139,142 @@ fun VocabScreen(
         }
     }
 
-    when (state.practiceMode) {
-        PracticeMode.FLASHCARDS -> {
-            FlashcardPracticeScreen(
-                items = state.filteredItems.ifEmpty { state.allItems },
-                onUpdateMastery = viewModel::setMastery,
-                onExit = viewModel::exitPractice
-            )
-            return
+    val activeDeck = state.activeDeck
+    if (activeDeck != null) {
+        when (activeDeck.mode) {
+            PracticeMode.FLASHCARDS -> {
+                FlashcardPracticeScreen(
+                    items = activeDeck.items,
+                    initialIndex = activeDeck.initialIndex,
+                    initialMissedIds = activeDeck.initialMissedIds,
+                    sessionLabel = activeDeck.label.ifBlank { "Flashcards" },
+                    requeueMissedEnabled = state.requeueMissed,
+                    onToggleRequeueMissed = viewModel::setRequeueMissed,
+                    onRecordReview = viewModel::recordReview,
+                    onRestoreSnapshot = viewModel::restoreReviewSnapshot,
+                    onTogglePin = viewModel::togglePinned,
+                    onSaveProgress = { ids, idx, missed ->
+                        viewModel.saveSessionProgress(PracticeMode.FLASHCARDS, ids, idx, missed, activeDeck.label)
+                    },
+                    onClearProgress = viewModel::clearSavedSession,
+                    onExit = viewModel::exitPractice
+                )
+                return
+            }
+            PracticeMode.FILL_BLANK -> {
+                ActiveRecallQuizScreen(
+                    items = activeDeck.items,
+                    initialIndex = activeDeck.initialIndex,
+                    initialMissedIds = activeDeck.initialMissedIds,
+                    sessionLabel = activeDeck.label.ifBlank { "Active Recall" },
+                    onRecordReview = viewModel::recordReview,
+                    onSaveProgress = { ids, idx, missed ->
+                        viewModel.saveSessionProgress(PracticeMode.FILL_BLANK, ids, idx, missed, activeDeck.label)
+                    },
+                    onClearProgress = viewModel::clearSavedSession,
+                    onExit = viewModel::exitPractice
+                )
+                return
+            }
+            PracticeMode.AI_COACH -> {
+                AiCoachScreen(
+                    items = activeDeck.items,
+                    viewModel = aiCoachViewModel,
+                    onExit = viewModel::exitPractice
+                )
+                return
+            }
+            PracticeMode.NONE -> Unit
         }
-        PracticeMode.FILL_BLANK -> {
-            ActiveRecallQuizScreen(
-                items = state.filteredItems.ifEmpty { state.allItems },
-                onUpdateMastery = viewModel::setMastery,
-                onExit = viewModel::exitPractice
-            )
-            return
-        }
-        PracticeMode.AI_COACH -> {
-            AiCoachScreen(
-                items = state.filteredItems.ifEmpty { state.allItems },
-                viewModel = aiCoachViewModel,
-                onExit = viewModel::exitPractice
-            )
-            return
-        }
-        PracticeMode.NONE -> Unit
     }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) }
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            AnimatedVisibility(visible = state.isSelectionMode) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${state.selectedIds.size} selected",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(onClick = viewModel::selectAllVisible) { Text("All Visible") }
+                                TextButton(onClick = viewModel::clearSelection) { Text("Cancel") }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val selectedWords = state.allItems.filter { it.id in state.selectedIds }
+                            Button(
+                                onClick = {
+                                    viewModel.startPractice(
+                                        PracticeMode.FLASHCARDS,
+                                        selectedWords,
+                                        "Selected (${selectedWords.size})"
+                                    )
+                                }
+                            ) {
+                                Text("Flashcards")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.startPractice(
+                                        PracticeMode.FILL_BLANK,
+                                        selectedWords,
+                                        "Recall (${selectedWords.size})"
+                                    )
+                                }
+                            ) {
+                                Text("Recall Quiz")
+                            }
+                            OutlinedButton(onClick = { viewModel.bulkSetPinned(state.selectedIds, true) }) {
+                                Text("Pin")
+                            }
+                            OutlinedButton(onClick = { viewModel.bulkSetMastery(state.selectedIds, false) }) {
+                                Text("Not Learned")
+                            }
+                            OutlinedButton(onClick = {
+                                tagDialogIds = state.selectedIds
+                                tagDialogInitial = ""
+                            }) {
+                                Text("Tag")
+                            }
+                            OutlinedButton(onClick = { viewModel.bulkDelete(state.selectedIds) }) {
+                                Text("Delete", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = innerPadding.calculateTopPadding()),
+                .padding(top = innerPadding.calculateTopPadding(), bottom = innerPadding.calculateBottomPadding()),
             contentAlignment = Alignment.TopCenter
         ) {
             LazyColumn(
@@ -173,69 +290,147 @@ fun VocabScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Vocabulary",
                                 style = MaterialTheme.typography.displaySmall,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = "${state.allItems.size} saved • ${state.masteredCount} mastered",
+                                text = "${state.allItems.size} saved · ${state.masteredCount} mastered · ${state.statusCounts[VocabStatusFilter.DUE] ?: 0} due",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 
-                        Box {
-                            IconButton(
-                                onClick = { showExportMenu = true },
-                                enabled = state.allItems.isNotEmpty(),
-                                modifier = Modifier.testTag("vocab_export_button")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box {
+                                IconButton(
+                                    onClick = { showSortMenu = true },
+                                    enabled = state.allItems.isNotEmpty(),
+                                    modifier = Modifier.testTag("vocab_sort_button")
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Sort,
+                                        contentDescription = "Sort vocabulary",
+                                        tint = MaterialTheme.colorScheme.onBackground
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showSortMenu,
+                                    onDismissRequest = { showSortMenu = false }
+                                ) {
+                                    VocabSortOrder.entries.forEach { order ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = if (state.sortOrder == order) "✓ ${order.label}" else order.label,
+                                                    fontWeight = if (state.sortOrder == order) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                viewModel.setSortOrder(order)
+                                                showSortMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box {
+                                IconButton(
+                                    onClick = { showExportMenu = true },
+                                    enabled = state.allItems.isNotEmpty(),
+                                    modifier = Modifier.testTag("vocab_export_button")
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Download,
+                                        contentDescription = "Export Vocabulary Vault",
+                                        tint = if (state.allItems.isNotEmpty()) {
+                                            MaterialTheme.colorScheme.onBackground
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                        }
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showExportMenu,
+                                    onDismissRequest = { showExportMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Export CSV (.csv)") },
+                                        onClick = {
+                                            showExportMenu = false
+                                            csvLauncher.launch("lexread_vocab.csv")
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Export JSON Backup (.json)") },
+                                        onClick = {
+                                            showExportMenu = false
+                                            jsonLauncher.launch("lexread_vocab.json")
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Export Anki Deck (.txt)") },
+                                        onClick = {
+                                            showExportMenu = false
+                                            ankiLauncher.launch("lexread_anki.txt")
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Resume Interrupted Session Banner
+                state.savedSession?.let { saved ->
+                    item(key = "resume_session_banner") {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Icon(
-                                    Icons.Outlined.Download,
-                                    contentDescription = "Export Vocabulary Vault",
-                                    tint = if (state.allItems.isNotEmpty()) {
-                                        MaterialTheme.colorScheme.onBackground
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                    }
+                                    Icons.Outlined.PlayArrow,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
-                            }
-                            DropdownMenu(
-                                expanded = showExportMenu,
-                                onDismissRequest = { showExportMenu = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Export CSV (.csv)") },
-                                    onClick = {
-                                        showExportMenu = false
-                                        pendingExportFormat = ExportFormat.CSV
-                                        csvLauncher.launch("lexread_vocab.csv")
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Export JSON Backup (.json)") },
-                                    onClick = {
-                                        showExportMenu = false
-                                        pendingExportFormat = ExportFormat.JSON
-                                        jsonLauncher.launch("lexread_vocab.json")
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Export Anki Deck (.txt)") },
-                                    onClick = {
-                                        showExportMenu = false
-                                        pendingExportFormat = ExportFormat.ANKI
-                                        ankiLauncher.launch("lexread_anki.txt")
-                                    }
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Resume ${saved.label.ifBlank { "Study Session" }}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    Text(
+                                        text = "Card ${saved.currentIndex + 1} of ${saved.wordIds.size} · ${saved.missedIds.size} missed",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                                TextButton(onClick = viewModel::discardSavedSession) {
+                                    Text("Drop", color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                }
+                                Button(
+                                    onClick = viewModel::resumeSavedSession,
+                                    modifier = Modifier.testTag("resume_session_button")
+                                ) {
+                                    Text("Resume")
+                                }
                             }
                         }
                     }
                 }
 
                 if (state.allItems.isNotEmpty()) {
+                    // Practice Launcher Row
                     item(key = "practice_buttons") {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -266,8 +461,13 @@ fun VocabScreen(
                                             style = MaterialTheme.typography.titleSmall,
                                             color = MaterialTheme.colorScheme.onPrimaryContainer
                                         )
+                                        val countLabel = if (state.batchSize == 0 || state.filteredItems.size <= state.batchSize) {
+                                            "${state.filteredItems.size} cards"
+                                        } else {
+                                            "Top ${state.batchSize} of ${state.filteredItems.size}"
+                                        }
                                         Text(
-                                            text = "Flip & rate",
+                                            text = countLabel,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
                                         )
@@ -301,7 +501,7 @@ fun VocabScreen(
                                             color = MaterialTheme.colorScheme.onSecondaryContainer
                                         )
                                         Text(
-                                            text = "Fill-in-blank",
+                                            text = "General meaning",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
                                         )
@@ -311,6 +511,32 @@ fun VocabScreen(
                         }
                     }
 
+                    // Bite-size Session Picker (huge help for 400+ word vaults!)
+                    item(key = "batch_size_row") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Deck:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(end = 2.dp)
+                            )
+                            listOf(10 to "10", 15 to "15", 20 to "20", 30 to "30", 50 to "50", 0 to "All").forEach { (sz, lbl) ->
+                                FilterChip(
+                                    selected = state.batchSize == sz,
+                                    onClick = { viewModel.setBatchSize(sz) },
+                                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+
+                    // AI Memory Coach Card
                     item(key = "ai_coach_entry") {
                         Surface(
                             onClick = { viewModel.startPractice(PracticeMode.AI_COACH) },
@@ -364,28 +590,211 @@ fun VocabScreen(
                         }
                     }
 
+                    // Search Bar with AI Search & Filter Mode
                     item(key = "search_bar") {
-                        OutlinedTextField(
-                            value = state.searchQuery,
-                            onValueChange = viewModel::setSearchQuery,
-                            placeholder = { Text("Search word, meaning, or sentence") },
-                            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                            trailingIcon = {
-                                if (state.searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { viewModel.setSearchQuery("") }) {
-                                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = state.searchQuery,
+                                    onValueChange = viewModel::setSearchQuery,
+                                    placeholder = {
+                                        Text(
+                                            if (state.aiSearchMode) "e.g. “hard verbs about emotion”"
+                                            else "Search word, meaning, or tag"
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            if (state.aiSearchMode) Icons.Outlined.AutoAwesome else Icons.Outlined.Search,
+                                            contentDescription = null,
+                                            tint = if (state.aiSearchMode) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        if (state.searchQuery.isNotEmpty()) {
+                                            IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                                                Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                                            }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(
+                                        imeAction = if (state.aiSearchMode) ImeAction.Search else ImeAction.Done
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = { if (state.aiSearchMode) viewModel.runAiFilter() }
+                                    ),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vocab_search_input")
+                                )
+
+                                Surface(
+                                    onClick = {
+                                        if (state.aiSearchMode && state.searchQuery.isNotBlank()) {
+                                            viewModel.runAiFilter()
+                                        } else {
+                                            viewModel.toggleAiSearchMode()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (state.aiSearchMode) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .height(56.dp)
+                                        .testTag("ai_search_toggle_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        if (state.isAiFiltering) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Outlined.AutoAwesome,
+                                                contentDescription = "AI Filter",
+                                                tint = if (state.aiSearchMode) MaterialTheme.colorScheme.onPrimary
+                                                else MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = if (state.aiSearchMode && state.searchQuery.isNotBlank()) "Go" else "AI",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (state.aiSearchMode) MaterialTheme.colorScheme.onPrimary
+                                            else MaterialTheme.colorScheme.onSurface
+                                        )
                                     }
                                 }
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("vocab_search_input")
-                        )
+                            }
+
+                            // Quick AI Filter Presets
+                            if (state.aiSearchMode && state.aiFilter == null) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(
+                                        "10 hardest words to review tonight",
+                                        "Formal & literary words",
+                                        "Emotions & personality",
+                                        "Action verbs"
+                                    ).forEach { preset ->
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = { viewModel.runAiFilter(preset) },
+                                            label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Active AI Filter Banner
+                            state.aiFilter?.let { banner ->
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "AI Filter: ${banner.matchedIds.size} words",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            TextButton(onClick = viewModel::clearAiFilter) {
+                                                Text("Clear")
+                                            }
+                                        }
+                                        Text(
+                                            text = banner.summary,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                        if (banner.matchedIds.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Button(
+                                                    onClick = {
+                                                        viewModel.startPractice(
+                                                            PracticeMode.FLASHCARDS,
+                                                            state.filteredItems,
+                                                            "AI Deck (${state.filteredItems.size})"
+                                                        )
+                                                    }
+                                                ) {
+                                                    Text("Study These")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { viewModel.bulkSetPinned(banner.matchedIds, true) }
+                                                ) {
+                                                    Text("Pin All")
+                                                }
+                                                if (banner.suggestedTag.isNotBlank()) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            viewModel.bulkApplyTag(banner.matchedIds, banner.suggestedTag)
+                                                        }
+                                                    ) {
+                                                        Text("Tag “${banner.suggestedTag}”")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    if (state.bookTitles.isNotEmpty()) {
+                    // Smart Auto-Status Filter Chips
+                    item(key = "status_filter_chips") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VocabStatusFilter.entries.forEach { filter ->
+                                val count = state.statusCounts[filter] ?: 0
+                                if (filter == VocabStatusFilter.ALL || count > 0 || state.statusFilter == filter) {
+                                    FilterChip(
+                                        selected = state.statusFilter == filter,
+                                        onClick = { viewModel.selectStatusFilter(filter) },
+                                        label = { Text("${filter.label} ($count)") },
+                                        modifier = Modifier.testTag("status_chip_${filter.name.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Custom Tag + Book Filter Chips
+                    if (state.bookTitles.isNotEmpty() || state.customTags.isNotEmpty()) {
                         item(key = "book_filter_chips") {
                             Row(
                                 modifier = Modifier
@@ -394,14 +803,33 @@ fun VocabScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 FilterChip(
-                                    selected = state.selectedBook == null,
-                                    onClick = { viewModel.selectBookFilter(null) },
+                                    selected = state.selectedBook == null && state.selectedTag == null,
+                                    onClick = {
+                                        viewModel.selectBookFilter(null)
+                                        viewModel.selectTagFilter(null)
+                                    },
                                     label = { Text("All Books") }
                                 )
+                                state.customTags.forEach { tag ->
+                                    FilterChip(
+                                        selected = state.selectedTag.equals(tag, ignoreCase = true),
+                                        onClick = {
+                                            viewModel.selectTagFilter(
+                                                if (state.selectedTag.equals(tag, ignoreCase = true)) null else tag
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(Icons.Outlined.Label, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        },
+                                        label = { Text(tag, maxLines = 1) }
+                                    )
+                                }
                                 state.bookTitles.forEach { title ->
                                     FilterChip(
                                         selected = state.selectedBook == title,
-                                        onClick = { viewModel.selectBookFilter(title) },
+                                        onClick = {
+                                            viewModel.selectBookFilter(if (state.selectedBook == title) null else title)
+                                        },
                                         label = {
                                             Text(
                                                 text = title,
@@ -412,6 +840,25 @@ fun VocabScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    item(key = "results_count_row") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Showing ${state.filteredItems.size} of ${state.allItems.size} · ${state.sortOrder.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Hold any card to select",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                            )
                         }
                     }
                 }
@@ -429,7 +876,7 @@ fun VocabScreen(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
                             Text(
-                                text = "No saved words match your current search or filter.",
+                                text = "No saved words match your current filter or search.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(22.dp)
@@ -438,9 +885,10 @@ fun VocabScreen(
                     }
                 } else {
                     items(state.filteredItems, key = { it.id }) { entry ->
+                        val isSelected = entry.id in state.selectedIds
                         val dismissState = rememberSwipeToDismissBoxState(
                             confirmValueChange = { value ->
-                                if (value == SwipeToDismissBoxValue.EndToStart) {
+                                if (!state.isSelectionMode && value == SwipeToDismissBoxValue.EndToStart) {
                                     viewModel.deleteWord(entry)
                                     true
                                 } else false
@@ -449,6 +897,7 @@ fun VocabScreen(
                         SwipeToDismissBox(
                             state = dismissState,
                             enableDismissFromStartToEnd = false,
+                            enableDismissFromEndToStart = !state.isSelectionMode,
                             backgroundContent = {
                                 Box(
                                     modifier = Modifier
@@ -468,10 +917,20 @@ fun VocabScreen(
                         ) {
                             VocabWordCard(
                                 entry = entry,
+                                isSelectionMode = state.isSelectionMode,
+                                isSelected = isSelected,
+                                isFetchingGeneral = state.fetchingGeneralForId == entry.id,
+                                onToggleSelect = { viewModel.toggleSelection(entry.id) },
                                 onToggleMastery = {
-                                    val next = if (entry.masteryLevel >= 1) 0 else 1
-                                    viewModel.setMastery(entry.id, next)
+                                    val learned = entry.masteryLevel == 0
+                                    viewModel.recordReview(entry, learned)
                                 },
+                                onTogglePin = { viewModel.togglePinned(entry.id, !entry.isPinned) },
+                                onEditTag = {
+                                    tagDialogIds = setOf(entry.id)
+                                    tagDialogInitial = entry.customTag
+                                },
+                                onFetchGeneralMeaning = { viewModel.fetchGeneralMeaningForLegacyWord(entry) },
                                 onDelete = { viewModel.deleteWord(entry) }
                             )
                         }
@@ -480,12 +939,71 @@ fun VocabScreen(
             }
         }
     }
+
+    // Tag Editor Dialog (single or bulk)
+    tagDialogIds?.let { ids ->
+        var tagDraft by remember(ids) { mutableStateOf(tagDialogInitial) }
+        AlertDialog(
+            onDismissRequest = { tagDialogIds = null },
+            title = { Text(if (ids.size == 1) "Set Custom Tag" else "Tag ${ids.size} Words") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = tagDraft,
+                        onValueChange = { tagDraft = it },
+                        label = { Text("Tag name (leave blank to clear)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (state.customTags.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.customTags.forEach { existing ->
+                                FilterChip(
+                                    selected = tagDraft.equals(existing, ignoreCase = true),
+                                    onClick = { tagDraft = existing },
+                                    label = { Text(existing) }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (ids.size == 1) {
+                        viewModel.setCustomTag(ids.first(), tagDraft)
+                    } else {
+                        viewModel.bulkApplyTag(ids, tagDraft)
+                    }
+                    tagDialogIds = null
+                }) {
+                    Text("Save Tag")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { tagDialogIds = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun VocabWordCard(
     entry: VocabEntity,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    isFetchingGeneral: Boolean,
+    onToggleSelect: () -> Unit,
     onToggleMastery: () -> Unit,
+    onTogglePin: () -> Unit,
+    onEditTag: () -> Unit,
+    onFetchGeneralMeaning: () -> Unit,
     onDelete: () -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -505,30 +1023,63 @@ private fun VocabWordCard(
         }
     }
 
+    val statusLabel = entry.autoStatusLabel
+    val statusBg = when (statusLabel) {
+        "STRUGGLING" -> MaterialTheme.colorScheme.errorContainer
+        "MASTERED" -> SageSavedContainer
+        "DUE" -> MaterialTheme.colorScheme.tertiaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val statusFg = when (statusLabel) {
+        "STRUGGLING" -> MaterialTheme.colorScheme.onErrorContainer
+        "MASTERED" -> SageSaved
+        "DUE" -> MaterialTheme.colorScheme.onTertiaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .clickable { expanded = !expanded }
+            .combinedClickable(
+                onClick = {
+                    if (isSelectionMode) onToggleSelect() else expanded = !expanded
+                },
+                onLongClick = onToggleSelect
+            )
             .testTag("vocab_card_${entry.id}"),
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            if (isSelected) 1.5.dp else 1.dp,
+            if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+        )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 6.dp, top = 14.dp, bottom = 14.dp),
+                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                if (isSelectionMode) {
+                    IconButton(onClick = onToggleSelect) {
+                        Icon(
+                            imageVector = if (isSelected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+                            contentDescription = if (isSelected) "Deselect word" else "Select word",
+                            tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
                     ) {
                         Text(
                             text = entry.word,
@@ -546,15 +1097,23 @@ private fun VocabWordCard(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
-                        if (entry.masteryLevel >= 1) {
+                        Surface(color = statusBg, shape = RoundedCornerShape(6.dp)) {
+                            Text(
+                                text = if (statusLabel == "STRUGGLING") "$statusLabel (${entry.lapsesCount}x)" else statusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = statusFg,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (entry.customTag.isNotBlank()) {
                             Surface(
-                                color = SageSavedContainer,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
                                 shape = RoundedCornerShape(6.dp)
                             ) {
                                 Text(
-                                    text = "MASTERED",
+                                    text = "#${entry.customTag}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = SageSaved,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
@@ -562,11 +1121,21 @@ private fun VocabWordCard(
                     }
 
                     Text(
-                        text = entry.englishMeaning,
+                        text = entry.generalMeaning.ifBlank { entry.englishMeaning },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = if (expanded) Int.MAX_VALUE else 2,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                IconButton(onClick = onTogglePin) {
+                    Icon(
+                        Icons.Outlined.PushPin,
+                        contentDescription = if (entry.isPinned) "Unpin word" else "Pin word for focus",
+                        tint = if (entry.isPinned) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        modifier = Modifier.size(18.dp)
                     )
                 }
 
@@ -596,31 +1165,34 @@ private fun VocabWordCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                    if (entry.generalMeaning.isNotBlank() && entry.generalMeaning != entry.englishMeaning) {
+                    if (entry.generalMeaning.isBlank()) {
+                        OutlinedButton(
+                            onClick = onFetchGeneralMeaning,
+                            enabled = !isFetchingGeneral
+                        ) {
+                            if (isFetchingGeneral) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Fetching…")
+                            } else {
+                                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Fetch Separate General Meaning")
+                            }
+                        }
+                    } else if (entry.generalMeaning != entry.englishMeaning) {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "WORD MEANING (GENERAL)",
+                                text = "IN THIS CONTEXT",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = entry.generalMeaning,
+                                text = entry.englishMeaning,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "IN THIS CONTEXT",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = entry.englishMeaning,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
                     }
                     Text(
                         text = highlightedSentence,
@@ -643,7 +1215,7 @@ private fun VocabWordCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = entry.bookTitle,
+                            text = "${entry.bookTitle} · ${entry.reviewCount} reviews",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 1,
@@ -651,10 +1223,18 @@ private fun VocabWordCard(
                             modifier = Modifier.weight(1f)
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = onEditTag) {
+                                Icon(
+                                    Icons.Outlined.Label,
+                                    contentDescription = "Edit tag",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
                             IconButton(onClick = onToggleMastery) {
                                 Icon(
                                     Icons.Outlined.CheckCircle,
-                                    contentDescription = if (entry.masteryLevel >= 1) "Mark still learning" else "Mark mastered",
+                                    contentDescription = if (entry.masteryLevel >= 1) "Mark not learned" else "Mark mastered",
                                     tint = if (entry.masteryLevel >= 1) SageSaved else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(20.dp)
                                 )
@@ -707,7 +1287,7 @@ private fun EmptyVaultCard() {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "Open any book in your Library and tap an unfamiliar word. Definitions are saved here automatically for flashcards, recall quizzes, and Anki export.",
+                text = "Open any book in your Library and hold an unfamiliar word to define it. Definitions are saved here automatically for flashcards, recall quizzes, and AI study decks.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

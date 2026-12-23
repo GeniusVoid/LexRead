@@ -142,6 +142,12 @@ class BackupFolderManager(
                         put("bookTitle", v.bookTitle)
                         put("createdAt", v.createdAt)
                         put("masteryLevel", v.masteryLevel)
+                        put("reviewCount", v.reviewCount)
+                        put("lapsesCount", v.lapsesCount)
+                        put("lastReviewedAt", v.lastReviewedAt)
+                        put("nextReviewAt", v.nextReviewAt)
+                        put("isPinned", v.isPinned)
+                        put("customTag", v.customTag)
                     })
                 }
                 writeTextFile(root, VOCAB_JSON, vocabArr.toString(2))
@@ -282,7 +288,13 @@ class BackupFolderManager(
                                 sourceSentence = sentence,
                                 bookTitle = obj.optString("bookTitle"),
                                 createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                                masteryLevel = obj.optInt("masteryLevel", 0)
+                                masteryLevel = obj.optInt("masteryLevel", 0),
+                                reviewCount = obj.optInt("reviewCount", 0),
+                                lapsesCount = obj.optInt("lapsesCount", 0),
+                                lastReviewedAt = obj.optLong("lastReviewedAt", 0L),
+                                nextReviewAt = obj.optLong("nextReviewAt", 0L),
+                                isPinned = obj.optBoolean("isPinned", false),
+                                customTag = obj.optString("customTag", "")
                             )
                         )
                         vocabRestored++

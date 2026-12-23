@@ -8,7 +8,7 @@ object VocabExporter {
 
     fun toCsv(items: List<VocabEntity>): String {
         val sb = StringBuilder()
-        sb.appendLine("Word,PartOfSpeech,GeneralMeaning,ContextMeaning,HindiMeaning,ContextNote,SourceSentence,BookTitle")
+        sb.appendLine("Word,PartOfSpeech,GeneralMeaning,ContextMeaning,HindiMeaning,ContextNote,SourceSentence,BookTitle,Status,CustomTag,Reviews,Lapses,Pinned")
         items.forEach { item ->
             sb.append(csvEscape(item.word)).append(',')
             sb.append(csvEscape(item.partOfSpeech)).append(',')
@@ -17,7 +17,12 @@ object VocabExporter {
             sb.append(csvEscape(item.hindiMeaning)).append(',')
             sb.append(csvEscape(item.contextNote)).append(',')
             sb.append(csvEscape(item.sourceSentence)).append(',')
-            sb.appendLine(csvEscape(item.bookTitle))
+            sb.append(csvEscape(item.bookTitle)).append(',')
+            sb.append(csvEscape(item.autoStatusLabel)).append(',')
+            sb.append(csvEscape(item.customTag)).append(',')
+            sb.append(item.reviewCount).append(',')
+            sb.append(item.lapsesCount).append(',')
+            sb.appendLine(if (item.isPinned) "true" else "false")
         }
         return sb.toString()
     }
@@ -35,6 +40,12 @@ object VocabExporter {
                 put("sourceSentence", item.sourceSentence)
                 put("bookTitle", item.bookTitle)
                 put("masteryLevel", item.masteryLevel)
+                put("reviewCount", item.reviewCount)
+                put("lapsesCount", item.lapsesCount)
+                put("lastReviewedAt", item.lastReviewedAt)
+                put("nextReviewAt", item.nextReviewAt)
+                put("isPinned", item.isPinned)
+                put("customTag", item.customTag)
                 put("createdAt", item.createdAt)
             })
         }

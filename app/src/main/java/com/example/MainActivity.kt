@@ -154,7 +154,12 @@ private fun LexReadRootApp(
         )
     )
     val vocabViewModel: VocabViewModel = viewModel(
-        factory = VocabViewModel.Factory(app.vocabRepository, app.backupManager)
+        factory = VocabViewModel.Factory(
+            app.vocabRepository,
+            app.backupManager,
+            app.preferences,
+            app.groqClient
+        )
     )
     val aiCoachViewModel: AiCoachViewModel = viewModel(
         factory = AiCoachViewModel.Factory(app.groqClient, app.preferences, app.vocabRepository)

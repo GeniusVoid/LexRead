@@ -486,6 +486,7 @@ class ReaderViewModel(
         ) {
             is GroqResult.Success -> {
                 val def = result.data
+                val existing = replaceExistingId?.let { vocabRepository.getById(it) }
                 val entity = VocabEntity(
                     id = replaceExistingId ?: 0L,
                     word = def.word.ifBlank { word },
@@ -497,8 +498,14 @@ class ReaderViewModel(
                     contextNote = def.contextNote,
                     sourceSentence = sentence,
                     bookTitle = bookTitle,
-                    createdAt = System.currentTimeMillis(),
-                    masteryLevel = 0
+                    createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                    masteryLevel = existing?.masteryLevel ?: 0,
+                    reviewCount = existing?.reviewCount ?: 0,
+                    lapsesCount = existing?.lapsesCount ?: 0,
+                    lastReviewedAt = existing?.lastReviewedAt ?: 0L,
+                    nextReviewAt = existing?.nextReviewAt ?: 0L,
+                    isPinned = existing?.isPinned ?: false,
+                    customTag = existing?.customTag ?: ""
                 )
                 val savedId = vocabRepository.saveVocab(entity)
                 backupManager.scheduleAutoBackup()
@@ -507,7 +514,7 @@ class ReaderViewModel(
                         lookupState = LookupSheetState.Ready(
                             entry = entity.copy(id = savedId),
                             fromCache = false,
-                            justSaved = true,
+                            justSaved = existing == null,
                             isRedefining = false,
                             usedBackupKeyNumber = if (def.usedKeyIndex > 0) def.usedKeyIndex + 1 else null,
                             chapterIndex = chapterIndex,
