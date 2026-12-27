@@ -10,6 +10,8 @@ data class TappedWordContext(
 
 object WordContextExtractor {
 
+    private val SENTENCE_TERMINATORS = charArrayOf('.', '!', '?', '\n')
+
     fun extractAtOffset(text: String, rawOffset: Int): TappedWordContext? {
         if (text.isBlank()) return null
         val safeOffset = rawOffset.coerceIn(0, text.lastIndex)
@@ -51,6 +53,67 @@ object WordContextExtractor {
         )
     }
 
+    /**
+     * Expands a character offset to the enclosing word boundaries [start, end).
+     */
+    fun extractWordBounds(text: String, rawOffset: Int): IntRange? {
+        if (text.isBlank()) return null
+        val safeOffset = rawOffset.coerceIn(0, text.lastIndex)
+        var anchor = safeOffset
+        if (!isWordChar(text[anchor])) {
+            anchor = when {
+                anchor > 0 && isWordChar(text[anchor - 1]) -> anchor - 1
+                anchor < text.lastIndex && isWordChar(text[anchor + 1]) -> anchor + 1
+                else -> return null
+            }
+        }
+        var start = anchor
+        while (start > 0 && isWordChar(text[start - 1])) start--
+        var end = anchor + 1
+        while (end < text.length && isWordChar(text[end])) end++
+        return if (start < end) start until end else null
+    }
+
+    /**
+     * Returns the character range [start, end) of the sentence containing [startIndex, endIndex)
+     * trimmed of leading/trailing whitespace so it can be highlighted inline accurately.
+     */
+    fun extractSentenceRange(text: String, startIndex: Int, endIndex: Int): IntRange {
+        if (text.isBlank()) return 0 until 0
+        val safeStart = startIndex.coerceIn(0, text.lastIndex)
+        val safeEnd = endIndex.coerceIn(safeStart, text.length)
+
+        var sStart = safeStart
+        while (sStart > 0) {
+            if (text[sStart - 1] in SENTENCE_TERMINATORS) break
+            sStart--
+        }
+        var sEnd = safeEnd
+        while (sEnd < text.length) {
+            val ch = text[sEnd]
+            if (ch in SENTENCE_TERMINATORS) {
+                if (ch != '\n') sEnd++
+                break
+            }
+            sEnd++
+        }
+        while (sStart < sEnd && text[sStart].isWhitespace()) sStart++
+        while (sEnd > sStart && text[sEnd - 1].isWhitespace()) sEnd--
+        return if (sStart < sEnd) sStart until sEnd else 0 until text.length
+    }
+
+    /**
+     * Extracts short surrounding prefix and suffix context for re-anchoring spans if parsers change.
+     */
+    fun extractAnchor(text: String, start: Int, end: Int, pad: Int = 24): Pair<String, String> {
+        if (text.isBlank() || start < 0 || end <= start || start >= text.length) return "" to ""
+        val safeStart = start.coerceIn(0, text.length)
+        val safeEnd = end.coerceIn(safeStart, text.length)
+        val prefixStart = (safeStart - pad).coerceAtLeast(0)
+        val suffixEnd = (safeEnd + pad).coerceAtMost(text.length)
+        return text.substring(prefixStart, safeStart) to text.substring(safeEnd, suffixEnd)
+    }
+
     fun cleanWord(raw: String): String {
         var w = raw.trim { !it.isLetterOrDigit() }
         // Trim possessive suffixes like 's or ’s
@@ -65,26 +128,9 @@ object WordContextExtractor {
     }
 
     private fun extractSentence(text: String, wordStart: Int, wordEnd: Int): String {
-        val terminators = charArrayOf('.', '!', '?', '\n')
-
-        var sStart = wordStart
-        while (sStart > 0) {
-            val prev = text[sStart - 1]
-            if (prev in terminators) {
-                break
-            }
-            sStart--
-        }
-
-        var sEnd = wordEnd
-        while (sEnd < text.length) {
-            val ch = text[sEnd]
-            if (ch in terminators) {
-                if (ch != '\n') sEnd++
-                break
-            }
-            sEnd++
-        }
+        val range = extractSentenceRange(text, wordStart, wordEnd)
+        val sStart = range.first
+        val sEnd = (range.last + 1).coerceAtMost(text.length)
 
         var sentence = text.substring(sStart, sEnd)
             .replace(Regex("\\s+"), " ")

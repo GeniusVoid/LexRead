@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.data.local.BookDao
 import com.example.data.local.BookEntity
+import com.example.data.local.LineNoteDao
 import com.example.data.local.PreferencesManager
 import com.example.reader.BookCacheStore
 import com.example.reader.EpubParser
@@ -21,7 +22,8 @@ import java.io.File
 class BookRepository(
     private val context: Context,
     private val bookDao: BookDao,
-    private val preferences: PreferencesManager
+    private val preferences: PreferencesManager,
+    private val lineNoteDao: LineNoteDao? = null
 ) {
     val allBooks: Flow<List<BookEntity>> = bookDao.observeAllBooks()
 
@@ -262,6 +264,7 @@ class BookRepository(
     suspend fun deleteBook(book: BookEntity) = withContext(Dispatchers.IO) {
         // Intentionally keeps all saved vocabulary words from this book!
         bookDao.deleteBookById(book.id)
+        lineNoteDao?.deleteNotesForBook(book.id)
         bookMetaCache.remove(book.id)
         cacheStore.remove(book.id)
         preferences.removeBookState(book.id)

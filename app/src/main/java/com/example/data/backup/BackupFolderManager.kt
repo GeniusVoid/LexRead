@@ -164,6 +164,13 @@ class BackupFolderManager(
                         put("noteText", n.noteText)
                         put("createdAt", n.createdAt)
                         put("updatedAt", n.updatedAt)
+                        put("startOffset", n.startOffset)
+                        put("endOffset", n.endOffset)
+                        put("highlightColor", n.highlightColor)
+                        put("entryType", n.entryType)
+                        put("customTag", n.customTag)
+                        put("anchorPrefix", n.anchorPrefix)
+                        put("anchorSuffix", n.anchorSuffix)
                     })
                 }
                 writeTextFile(root, NOTES_JSON, notesArr.toString(2))
@@ -301,12 +308,13 @@ class BackupFolderManager(
                     }
                 }
 
-                // 3. Restore line notes (remapping bookId by old id or title)
+                // 3. Restore line notes & highlights (remapping bookId by old id or title)
                 readTextFile(root, NOTES_JSON)?.let { raw ->
                     val existingNotes = noteRepository.getAllOnce().map {
-                        "${it.bookTitle.lowercase().trim()}|${it.chapterIndex}|${it.blockIndex}"
+                        "${it.bookTitle.lowercase().trim()}|${it.chapterIndex}|${it.blockIndex}|${it.startOffset}|${it.endOffset}|${it.createdAt}"
                     }.toMutableSet()
 
+                    val toSave = mutableListOf<LineNoteEntity>()
                     val arr = JSONArray(raw)
                     for (i in 0 until arr.length()) {
                         val obj = arr.getJSONObject(i)
@@ -314,17 +322,24 @@ class BackupFolderManager(
                         val bookTitle = obj.optString("bookTitle").trim()
                         val chapterIndex = obj.optInt("chapterIndex", 0)
                         val blockIndex = obj.optInt("blockIndex", 0)
+                        val startOffset = obj.optInt("startOffset", -1)
+                        val endOffset = obj.optInt("endOffset", -1)
+                        val highlightColor = obj.optString("highlightColor", "")
                         val noteText = obj.optString("noteText").trim()
-                        if (noteText.isBlank()) continue
+                        val createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                        if (noteText.isBlank() && highlightColor.isBlank() && startOffset < 0) continue
 
-                        val dedupeKey = "${bookTitle.lowercase()}|$chapterIndex|$blockIndex"
+                        val dedupeKey = "${bookTitle.lowercase()}|$chapterIndex|$blockIndex|$startOffset|$endOffset|$createdAt"
                         if (!existingNotes.add(dedupeKey)) continue
 
                         val mappedBookId = bookIdMapByOldId[oldBookId]
                             ?: bookIdMapByTitle[bookTitle.lowercase()]
                             ?: continue
 
-                        noteRepository.saveNote(
+                        val entryType = obj.optString("entryType").ifBlank {
+                            LineNoteEntity.resolveEntryType(noteText, highlightColor, startOffset)
+                        }
+                        toSave.add(
                             LineNoteEntity(
                                 bookId = mappedBookId,
                                 bookTitle = bookTitle,
@@ -332,11 +347,21 @@ class BackupFolderManager(
                                 blockIndex = blockIndex,
                                 lineSnippet = obj.optString("lineSnippet"),
                                 noteText = noteText,
-                                createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                                updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                                createdAt = createdAt,
+                                updatedAt = obj.optLong("updatedAt", createdAt),
+                                startOffset = startOffset,
+                                endOffset = endOffset,
+                                highlightColor = highlightColor,
+                                entryType = entryType,
+                                customTag = obj.optString("customTag", ""),
+                                anchorPrefix = obj.optString("anchorPrefix", ""),
+                                anchorSuffix = obj.optString("anchorSuffix", "")
                             )
                         )
-                        notesRestored++
+                    }
+                    if (toSave.isNotEmpty()) {
+                        noteRepository.saveAll(toSave)
+                        notesRestored = toSave.size
                     }
                 }
 
@@ -364,12 +389,27 @@ class BackupFolderManager(
     }
 
     private fun writeTextFile(parent: DocumentFile, name: String, content: String) {
-        parent.findFile(name)?.delete()
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        val existing = parent.findFile(name)
+        if (existing != null && existing.isFile) {
+            val wroteInPlace = runCatching {
+                context.contentResolver.openOutputStream(existing.uri, "rwt")?.use { out ->
+                    out.write(bytes)
+                } != null
+            }.getOrDefault(false)
+            if (wroteInPlace) return
+        }
         val file = parent.createFile("application/json", name)
             ?: error("Could not create '$name' in backup directory.")
-        context.contentResolver.openOutputStream(file.uri, "wt")?.use { out ->
-            out.write(content.toByteArray(Charsets.UTF_8))
-        } ?: error("Could not write '$name'.")
+        try {
+            context.contentResolver.openOutputStream(file.uri, "wt")?.use { out ->
+                out.write(bytes)
+            } ?: error("Could not write '$name'.")
+            existing?.takeIf { it.uri != file.uri }?.delete()
+        } catch (t: Throwable) {
+            file.delete()
+            throw t
+        }
     }
 
     private fun readTextFile(parent: DocumentFile, name: String): String? {

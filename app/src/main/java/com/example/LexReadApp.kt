@@ -35,7 +35,7 @@ class LexReadApp : Application() {
         PDFBoxResourceLoader.init(applicationContext)
         database = LexReadDatabase.getInstance(this)
         preferences = PreferencesManager(this)
-        bookRepository = BookRepository(this, database.bookDao(), preferences)
+        bookRepository = BookRepository(this, database.bookDao(), preferences, database.lineNoteDao())
         vocabRepository = VocabRepository(database.vocabDao())
         noteRepository = NoteRepository(database.lineNoteDao())
         backupManager = BackupFolderManager(

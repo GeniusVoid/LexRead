@@ -1,5 +1,6 @@
 package com.example.ui.reader
 
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -8,31 +9,43 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkAdded
+import androidx.compose.material.icons.outlined.BorderColor
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FontDownload
+import androidx.compose.material.icons.outlined.FormatColorText
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -42,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -49,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +71,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -67,30 +86,79 @@ import com.example.data.local.LineNoteEntity
 import com.example.data.local.ReaderSettings
 import com.example.data.local.ReaderThemeMode
 import com.example.reader.FontManager
+import com.example.reader.NoteExporter
 import com.example.ui.theme.LiterataFamily
+import com.example.ui.theme.ReaderPalette
 import com.example.ui.theme.SageSaved
 import com.example.ui.theme.SageSavedContainer
+import com.example.ui.theme.highlightSwatchColor
 import com.example.ui.theme.toPalette
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+
+private enum class NotesFilter {
+    ALL,
+    NOTES,
+    HIGHLIGHTS
+}
+
+@Composable
+private fun HighlightColorDotRow(
+    selectedColor: String,
+    isDark: Boolean,
+    onSelect: (String) -> Unit,
+    dotSizeDp: Int = 28
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        LineNoteEntity.ALL_COLORS.forEach { colorKey ->
+            val swatch = highlightSwatchColor(colorKey, isDark)
+            val isSelected = selectedColor.equals(colorKey, ignoreCase = true)
+            Box(
+                modifier = Modifier
+                    .size(dotSizeDp.dp)
+                    .clip(CircleShape)
+                    .background(swatch.copy(alpha = if (isSelected) 0.95f else 0.72f))
+                    .border(
+                        width = if (isSelected) 2.5.dp else 1.dp,
+                        color = if (isSelected) {
+                            if (isDark) Color.White else Color(0xFF1A1A1A)
+                        } else Color.Transparent,
+                        shape = CircleShape
+                    )
+                    .clickable { onSelect(colorKey) }
+                    .testTag("highlight_color_${colorKey.lowercase()}")
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WordLookupBottomSheet(
     state: LookupSheetState,
+    palette: ReaderPalette,
+    activeHighlightColor: String,
     onDismiss: () -> Unit,
-    onRedefine: (word: String, sentence: String, existingId: Long?, chapterIndex: Int, blockIndex: Int) -> Unit,
+    onRedefine: (word: String, sentence: String, existingId: Long?, chapterIndex: Int, blockIndex: Int, wordStart: Int, wordEnd: Int) -> Unit,
     onUndoDelete: (Long) -> Unit,
-    onRetry: (word: String, sentence: String, chapterIndex: Int, blockIndex: Int) -> Unit,
-    onAddNoteOnLine: (chapterIndex: Int, blockIndex: Int, lineSnippet: String) -> Unit,
+    onRetry: (word: String, sentence: String, chapterIndex: Int, blockIndex: Int, wordStart: Int, wordEnd: Int) -> Unit,
+    onHighlightSentence: (chapterIndex: Int, blockIndex: Int, wordStart: Int, wordEnd: Int, colorKey: String) -> Unit,
+    onSelectSpan: (chapterIndex: Int, blockIndex: Int, wordStart: Int, wordEnd: Int) -> Unit,
+    onAddNoteOnLine: (chapterIndex: Int, blockIndex: Int, wordStart: Int, wordEnd: Int, fallbackSentence: String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     if (state is LookupSheetState.Hidden) return
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val errorColor = if (palette.isDark) Color(0xFFFF8A80) else Color(0xFFB3261E)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = palette.surface,
+        contentColor = palette.text,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
         Column(
@@ -106,12 +174,12 @@ fun WordLookupBottomSheet(
                     Text(
                         text = state.word,
                         style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = palette.text
                     )
                     Text(
                         text = "“${state.sentence}”",
                         style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = palette.muted
                     )
                     Row(
                         modifier = Modifier
@@ -120,17 +188,22 @@ fun WordLookupBottomSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.4.dp)
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.4.dp,
+                            color = palette.accent
+                        )
                         Text(
                             text = "Defining word & context nuance with Groq…",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = palette.muted
                         )
                     }
                 }
 
                 is LookupSheetState.Ready -> {
                     val entry = state.entry
+                    val displaySentence = state.currentSentence.ifBlank { entry.sourceSentence }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -140,26 +213,26 @@ fun WordLookupBottomSheet(
                             Text(
                                 text = entry.word,
                                 style = MaterialTheme.typography.displaySmall.copy(fontSize = 28.sp),
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = palette.text
                             )
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    color = palette.accent.copy(alpha = 0.16f),
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
                                         text = entry.partOfSpeech,
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        color = palette.accent,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                     )
                                 }
                                 state.usedBackupKeyNumber?.let { keyNum ->
                                     Surface(
-                                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                                        color = palette.quoteBar.copy(alpha = 0.18f),
                                         shape = RoundedCornerShape(6.dp)
                                     ) {
                                         Row(
@@ -170,13 +243,13 @@ fun WordLookupBottomSheet(
                                             Icon(
                                                 Icons.Outlined.Key,
                                                 contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                tint = palette.quoteBar,
                                                 modifier = Modifier.size(12.dp)
                                             )
                                             Text(
                                                 text = "Backup Key #$keyNum",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                                                color = palette.quoteBar
                                             )
                                         }
                                     }
@@ -185,8 +258,9 @@ fun WordLookupBottomSheet(
                         }
 
                         Surface(
-                            color = if (state.justSaved) SageSavedContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(10.dp)
+                            color = if (state.justSaved) SageSavedContainer else palette.background.copy(alpha = 0.8f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, palette.divider)
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -196,13 +270,13 @@ fun WordLookupBottomSheet(
                                 Icon(
                                     imageVector = Icons.Outlined.BookmarkAdded,
                                     contentDescription = null,
-                                    tint = if (state.justSaved) SageSaved else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (state.justSaved) SageSaved else palette.muted,
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(
                                     text = if (state.justSaved) "Saved" else "Cached",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (state.justSaved) SageSaved else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (state.justSaved) SageSaved else palette.muted
                                 )
                             }
                         }
@@ -211,8 +285,9 @@ fun WordLookupBottomSheet(
                     // Dual Meaning Cards: Word Meaning + Context Meaning
                     if (entry.generalMeaning.isNotBlank() && entry.generalMeaning != entry.englishMeaning) {
                         Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            color = palette.background.copy(alpha = 0.65f),
                             shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, palette.divider),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
@@ -222,21 +297,21 @@ fun WordLookupBottomSheet(
                                 Text(
                                     text = "WORD MEANING (GENERAL)",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = palette.muted
                                 )
                                 Text(
                                     text = entry.generalMeaning,
                                     style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    color = palette.text
                                 )
                             }
                         }
                     }
 
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                        color = palette.accent.copy(alpha = 0.10f),
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.28f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -246,12 +321,12 @@ fun WordLookupBottomSheet(
                             Text(
                                 text = "IN THIS CONTEXT",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                                color = palette.accent
                             )
                             Text(
                                 text = entry.englishMeaning,
                                 style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.5.sp, lineHeight = 24.sp),
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = palette.text
                             )
                         }
                     }
@@ -261,19 +336,19 @@ fun WordLookupBottomSheet(
                             Text(
                                 text = "NUANCE NOTE",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = palette.muted
                             )
                             Text(
                                 text = entry.contextNote,
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = palette.muted
                             )
                         }
                     }
 
                     if (entry.hindiMeaning.isNotBlank()) {
                         Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                            color = palette.quoteBar.copy(alpha = 0.12f),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -284,41 +359,124 @@ fun WordLookupBottomSheet(
                                 Text(
                                     text = "HINDI MEANING",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    color = palette.quoteBar
                                 )
                                 Text(
                                     text = entry.hindiMeaning,
                                     style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    color = palette.text
                                 )
                             }
                         }
                     }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                    HorizontalDivider(color = palette.divider)
 
                     Text(
-                        text = "“${entry.sourceSentence}”",
+                        text = "“$displaySentence”",
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = LiterataFamily,
                             fontStyle = FontStyle.Italic,
                             lineHeight = 19.sp
                         ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = palette.muted
                     )
 
-                    OutlinedButton(
-                        onClick = {
-                            onDismiss()
-                            onAddNoteOnLine(state.chapterIndex, state.blockIndex, entry.sourceSentence)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("lookup_add_line_note_button")
+                    // 1-Tap Highlight / Note / Select bridge right from word lookup
+                    Surface(
+                        color = palette.background.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, palette.divider),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Outlined.EditNote, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add / Edit Note on This Line")
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.BorderColor,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = "Highlight sentence",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.text
+                                    )
+                                }
+                                HighlightColorDotRow(
+                                    selectedColor = activeHighlightColor,
+                                    isDark = palette.isDark,
+                                    dotSizeDp = 24,
+                                    onSelect = { colorKey ->
+                                        onDismiss()
+                                        onHighlightSentence(
+                                            state.chapterIndex,
+                                            state.blockIndex,
+                                            state.wordStart,
+                                            state.wordEnd,
+                                            colorKey
+                                        )
+                                    }
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onDismiss()
+                                        onAddNoteOnLine(
+                                            state.chapterIndex,
+                                            state.blockIndex,
+                                            state.wordStart,
+                                            state.wordEnd,
+                                            displaySentence
+                                        )
+                                    },
+                                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.5f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("lookup_add_line_note_button")
+                                ) {
+                                    Icon(Icons.Outlined.EditNote, contentDescription = null, modifier = Modifier.size(17.dp), tint = palette.accent)
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Add Note", color = palette.accent, maxLines = 1)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        onDismiss()
+                                        onSelectSpan(
+                                            state.chapterIndex,
+                                            state.blockIndex,
+                                            state.wordStart,
+                                            state.wordEnd
+                                        )
+                                    },
+                                    border = BorderStroke(1.dp, palette.divider),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("lookup_select_span_button")
+                                ) {
+                                    Icon(Icons.Outlined.FormatColorText, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.text)
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Select Span", color = palette.text, maxLines = 1)
+                                }
+                            }
+                        }
                     }
 
                     Row(
@@ -330,24 +488,27 @@ fun WordLookupBottomSheet(
                             onClick = {
                                 onRedefine(
                                     entry.word,
-                                    entry.sourceSentence,
+                                    displaySentence,
                                     entry.id,
                                     state.chapterIndex,
-                                    state.blockIndex
+                                    state.blockIndex,
+                                    state.wordStart,
+                                    state.wordEnd
                                 )
                             },
                             enabled = !state.isRedefining,
+                            border = BorderStroke(1.dp, palette.divider),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("redefine_groq_button")
                         ) {
                             if (state.isRedefining) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.accent)
                             } else {
-                                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accent)
                             }
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (state.isRedefining) "Refreshing…" else "Re-define with Groq")
+                            Text(if (state.isRedefining) "Refreshing…" else "Re-define with Groq", color = palette.text)
                         }
 
                         TextButton(
@@ -358,12 +519,12 @@ fun WordLookupBottomSheet(
                                 if (state.justSaved) Icons.Outlined.Undo else Icons.Outlined.DeleteOutline,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.error
+                                tint = errorColor
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (state.justSaved) "Undo" else "Delete",
-                                color = MaterialTheme.colorScheme.error
+                                color = errorColor
                             )
                         }
                     }
@@ -377,20 +538,64 @@ fun WordLookupBottomSheet(
                         Icon(
                             imageVector = Icons.Outlined.ErrorOutline,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error
+                            tint = errorColor
                         )
                         Text(
                             text = state.word,
                             style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = palette.text
                         )
                     }
 
                     Text(
                         text = state.message,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = palette.muted
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onAddNoteOnLine(
+                                    state.chapterIndex,
+                                    state.blockIndex,
+                                    state.wordStart,
+                                    state.wordEnd,
+                                    state.sentence
+                                )
+                            },
+                            border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("lookup_error_add_note_button")
+                        ) {
+                            Icon(Icons.Outlined.EditNote, contentDescription = null, modifier = Modifier.size(17.dp), tint = palette.accent)
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Add Note", color = palette.accent)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onHighlightSentence(
+                                    state.chapterIndex,
+                                    state.blockIndex,
+                                    state.wordStart,
+                                    state.wordEnd,
+                                    activeHighlightColor
+                                )
+                            },
+                            border = BorderStroke(1.dp, palette.divider),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Outlined.BorderColor, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.text)
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Highlight", color = palette.text)
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -402,6 +607,7 @@ fun WordLookupBottomSheet(
                                     onDismiss()
                                     onOpenSettings()
                                 },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("lookup_open_settings_button")
@@ -412,7 +618,17 @@ fun WordLookupBottomSheet(
                             }
                         } else {
                             Button(
-                                onClick = { onRetry(state.word, state.sentence, state.chapterIndex, state.blockIndex) },
+                                onClick = {
+                                    onRetry(
+                                        state.word,
+                                        state.sentence,
+                                        state.chapterIndex,
+                                        state.blockIndex,
+                                        state.wordStart,
+                                        state.wordEnd
+                                    )
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("lookup_retry_button")
@@ -422,8 +638,8 @@ fun WordLookupBottomSheet(
                                 Text("Retry")
                             }
                         }
-                        OutlinedButton(onClick = onDismiss) {
-                            Text("Close")
+                        OutlinedButton(onClick = onDismiss, border = BorderStroke(1.dp, palette.divider)) {
+                            Text("Close", color = palette.text)
                         }
                     }
                 }
@@ -438,22 +654,38 @@ fun WordLookupBottomSheet(
 @Composable
 fun LineNoteEditorSheet(
     target: LineNoteTarget,
+    palette: ReaderPalette,
     onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
+    onSave: (noteText: String, colorKey: String, customTag: String) -> Unit,
+    onRemoveNoteKeepHighlight: (Long) -> Unit,
     onDelete: (Long) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var noteText by remember(target) { mutableStateOf(target.existingNote?.noteText.orEmpty()) }
+    var selectedColor by remember(target) {
+        mutableStateOf(target.highlightColor.ifBlank { LineNoteEntity.COLOR_AMBER })
+    }
+    var selectedTag by remember(target) { mutableStateOf(target.customTag) }
+    val focusRequester = remember { FocusRequester() }
+    val isSpan = target.startOffset >= 0 && target.endOffset > target.startOffset
+    val errorColor = if (palette.isDark) Color(0xFFFF8A80) else Color(0xFFB3261E)
+
+    LaunchedEffect(target) {
+        delay(150L)
+        runCatching { focusRequester.requestFocus() }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = palette.surface,
+        contentColor = palette.text,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -463,20 +695,25 @@ fun LineNoteEditorSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    Icons.Outlined.StickyNote2,
+                    if (isSpan) Icons.Outlined.BorderColor else Icons.Outlined.StickyNote2,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
+                    tint = palette.highlightAccentFor(selectedColor)
                 )
                 Text(
-                    text = if (target.existingNote == null) "Add Line Note" else "Edit Line Note",
+                    text = when {
+                        target.existingNote == null && isSpan -> "Highlight & Note"
+                        target.existingNote == null -> "Add Paragraph Note"
+                        isSpan -> "Edit Highlight Note"
+                        else -> "Edit Paragraph Note"
+                    },
                     style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = palette.text
                 )
             }
 
             if (target.lineSnippet.isNotBlank()) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    color = palette.highlightColorFor(selectedColor),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -484,56 +721,117 @@ fun LineNoteEditorSheet(
                         text = "“${target.lineSnippet}”",
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = LiterataFamily,
-                            fontStyle = FontStyle.Italic
+                            fontStyle = FontStyle.Italic,
+                            lineHeight = 19.sp
                         ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 3,
+                        color = palette.text,
+                        maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(10.dp)
+                        modifier = Modifier.padding(11.dp)
                     )
+                }
+            }
+
+            // Color swatch selector with semantic label
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = LineNoteEntity.colorLabel(selectedColor),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.highlightAccentFor(selectedColor)
+                )
+                HighlightColorDotRow(
+                    selectedColor = selectedColor,
+                    isDark = palette.isDark,
+                    onSelect = { selectedColor = it }
+                )
+            }
+
+            // Quick tag chips
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LineNoteEntity.QUICK_TAGS.forEach { tag ->
+                    val active = selectedTag.equals(tag, ignoreCase = true)
+                    Surface(
+                        onClick = { selectedTag = if (active) "" else tag },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (active) palette.accent.copy(alpha = 0.18f) else palette.background.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, if (active) palette.accent else palette.divider)
+                    ) {
+                        Text(
+                            text = "#$tag",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) palette.accent else palette.muted,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
 
             OutlinedTextField(
                 value = noteText,
                 onValueChange = { noteText = it },
-                label = { Text("Your note for this passage") },
+                label = { Text(if (isSpan) "Note (optional for highlight-only)" else "Your exclusive note for this passage") },
                 minLines = 3,
                 maxLines = 6,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = palette.accent,
+                    unfocusedBorderColor = palette.divider,
+                    focusedTextColor = palette.text,
+                    unfocusedTextColor = palette.text,
+                    cursorColor = palette.accent,
+                    focusedLabelColor = palette.accent,
+                    unfocusedLabelColor = palette.muted
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .focusRequester(focusRequester)
                     .testTag("line_note_input")
             )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (target.existingNote != null) {
+                val existing = target.existingNote
+                if (existing != null) {
                     TextButton(
-                        onClick = { onDelete(target.existingNote.id) },
+                        onClick = { onDelete(existing.id) },
                         modifier = Modifier.testTag("delete_line_note_button")
                     ) {
                         Icon(
                             Icons.Outlined.DeleteOutline,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
+                            tint = errorColor,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Delete", color = errorColor)
+                    }
+                    if (isSpan && existing.hasNoteText) {
+                        TextButton(onClick = { onRemoveNoteKeepHighlight(existing.id) }) {
+                            Text("Clear note", color = palette.muted)
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.weight(1f))
-                OutlinedButton(onClick = onDismiss) {
-                    Text("Cancel")
+                OutlinedButton(onClick = onDismiss, border = BorderStroke(1.dp, palette.divider)) {
+                    Text("Cancel", color = palette.text)
                 }
                 Button(
-                    onClick = { onSave(noteText) },
+                    onClick = { onSave(noteText, selectedColor, selectedTag) },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                     modifier = Modifier.testTag("save_line_note_button")
                 ) {
-                    Text("Save Note")
+                    Text(if (noteText.isBlank() && isSpan) "Save Highlight" else "Save")
                 }
             }
         }
@@ -543,105 +841,292 @@ fun LineNoteEditorSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookNotesSheet(
+    bookTitle: String,
     notes: List<LineNoteEntity>,
     isPdf: Boolean,
+    palette: ReaderPalette,
     onDismiss: () -> Unit,
     onJumpToNote: (LineNoteEntity) -> Unit,
+    onEditNote: (LineNoteEntity) -> Unit,
     onDeleteNote: (Long) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
+    var searchQuery by remember { mutableStateOf("") }
+    var activeFilter by remember { mutableStateOf(NotesFilter.ALL) }
+    var colorFilter by remember { mutableStateOf<String?>(null) }
+    val errorColor = if (palette.isDark) Color(0xFFFF8A80) else Color(0xFFB3261E)
+
+    val filteredNotes = remember(notes, searchQuery, activeFilter, colorFilter) {
+        val q = searchQuery.trim().lowercase()
+        notes.filter { n ->
+            val typeMatch = when (activeFilter) {
+                NotesFilter.ALL -> true
+                NotesFilter.NOTES -> n.hasNoteText
+                NotesFilter.HIGHLIGHTS -> n.isSpanHighlight || n.hasHighlightColor
+            }
+            val colorMatch = colorFilter == null || n.highlightColor.equals(colorFilter, ignoreCase = true)
+            val textMatch = q.isEmpty() ||
+                n.noteText.lowercase().contains(q) ||
+                n.lineSnippet.lowercase().contains(q) ||
+                n.customTag.lowercase().contains(q)
+            typeMatch && colorMatch && textMatch
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = palette.surface,
+        contentColor = palette.text,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .heightIn(max = 580.dp)
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    Icons.Outlined.StickyNote2,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "Book Notes (${notes.size})",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.StickyNote2,
+                        contentDescription = null,
+                        tint = palette.accent
+                    )
+                    Text(
+                        text = "Notes & Highlights (${notes.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.text
+                    )
+                }
+
+                if (notes.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            val md = NoteExporter.toMarkdown(bookTitle, filteredNotes, isPdf = isPdf)
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "Notes — $bookTitle")
+                                putExtra(Intent.EXTRA_TEXT, md)
+                            }
+                            context.startActivity(Intent.createChooser(sendIntent, "Export Notes as Markdown"))
+                        },
+                        modifier = Modifier.testTag("export_notes_markdown_button")
+                    ) {
+                        Icon(
+                            Icons.Outlined.Share,
+                            contentDescription = "Export Markdown",
+                            tint = palette.accent
+                        )
+                    }
+                }
             }
 
-            if (notes.isEmpty()) {
+            if (notes.isNotEmpty()) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search highlights, notes, or #tags…") },
+                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Clear", tint = palette.muted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = palette.accent,
+                        unfocusedBorderColor = palette.divider,
+                        focusedTextColor = palette.text,
+                        unfocusedTextColor = palette.text,
+                        cursorColor = palette.accent
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf(
+                        NotesFilter.ALL to "All",
+                        NotesFilter.HIGHLIGHTS to "Highlights",
+                        NotesFilter.NOTES to "With Note"
+                    ).forEach { (filter, label) ->
+                        val active = activeFilter == filter
+                        Surface(
+                            onClick = { activeFilter = filter },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (active) palette.accent.copy(alpha = 0.18f) else palette.background.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, if (active) palette.accent else palette.divider)
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) palette.accent else palette.muted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    LineNoteEntity.ALL_COLORS.forEach { key ->
+                        val swatch = highlightSwatchColor(key, palette.isDark)
+                        val active = colorFilter == key
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(swatch.copy(alpha = if (active) 1f else 0.6f))
+                                .border(
+                                    width = if (active) 2.dp else 0.dp,
+                                    color = if (active) palette.text else Color.Transparent,
+                                    shape = CircleShape
+                                )
+                                .clickable { colorFilter = if (active) null else key }
+                        )
+                    }
+                }
+            }
+
+            if (filteredNotes.isEmpty()) {
                 Text(
-                    text = "No notes in this book yet. Toggle the Note Mode button in the top bar (or hold a word and tap “Add Note on This Line”) to attach thoughts to any passage.",
+                    text = if (notes.isEmpty()) {
+                        "No highlights or notes yet. Tap the pen icon in the top bar for Sentence, Paragraph, or Custom highlighting — or hold any word to look it up and highlight its sentence in one tap."
+                    } else {
+                        "No matching notes or highlights."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 12.dp)
+                    color = palette.muted,
+                    modifier = Modifier.padding(vertical = 16.dp)
                 )
             } else {
-                notes.forEach { note ->
-                    Surface(
-                        onClick = {
-                            onDismiss()
-                            onJumpToNote(note)
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(items = filteredNotes, key = { it.id }) { note ->
+                        val accentBar = if (note.highlightColor.isNotBlank()) {
+                            palette.highlightAccentFor(note.highlightColor)
+                        } else palette.accent
+
+                        Surface(
+                            onClick = {
+                                onDismiss()
+                                onJumpToNote(note)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.background.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, palette.divider),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(
-                                    text = "${if (isPdf) "Page" else "Chapter"} ${note.chapterIndex + 1}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                IconButton(
-                                    onClick = { onDeleteNote(note.id) },
-                                    modifier = Modifier.size(48.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        Icons.Outlined.DeleteOutline,
-                                        contentDescription = "Delete note",
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(18.dp)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(9.dp)
+                                                .clip(CircleShape)
+                                                .background(accentBar)
+                                        )
+                                        Text(
+                                            text = "${if (isPdf) "Page" else "Ch"} ${note.chapterIndex + 1}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = accentBar
+                                        )
+                                        if (note.customTag.isNotBlank()) {
+                                            Text(
+                                                text = "#${note.customTag}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.muted
+                                            )
+                                        }
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                onDismiss()
+                                                onEditNote(note)
+                                            },
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Edit,
+                                                contentDescription = "Edit note",
+                                                tint = palette.accent,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onDeleteNote(note.id) },
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.DeleteOutline,
+                                                contentDescription = "Delete note",
+                                                tint = errorColor,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (note.lineSnippet.isNotBlank()) {
+                                    Surface(
+                                        color = if (note.highlightColor.isNotBlank()) {
+                                            palette.highlightColorFor(note.highlightColor)
+                                        } else Color.Transparent,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "“${note.lineSnippet}”",
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = LiterataFamily,
+                                                fontStyle = FontStyle.Italic
+                                            ),
+                                            color = palette.text.copy(alpha = 0.9f),
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(
+                                                horizontal = if (note.highlightColor.isNotBlank()) 6.dp else 0.dp,
+                                                vertical = if (note.highlightColor.isNotBlank()) 4.dp else 0.dp
+                                            )
+                                        )
+                                    }
+                                }
+                                if (note.noteText.isNotBlank()) {
+                                    Text(
+                                        text = note.noteText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.text
                                     )
                                 }
                             }
-                            if (note.lineSnippet.isNotBlank()) {
-                                Text(
-                                    text = "“${note.lineSnippet}”",
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = LiterataFamily,
-                                        fontStyle = FontStyle.Italic
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Text(
-                                text = note.noteText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
                         }
                     }
                 }

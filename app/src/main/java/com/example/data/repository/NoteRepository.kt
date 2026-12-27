@@ -12,10 +12,20 @@ class NoteRepository(private val noteDao: LineNoteDao) {
 
     suspend fun getAllOnce(): List<LineNoteEntity> = noteDao.getAllNotesOnce()
 
+    suspend fun findById(id: Long): LineNoteEntity? = noteDao.findById(id)
+
     suspend fun findNoteAt(bookId: Long, chapterIndex: Int, blockIndex: Int): LineNoteEntity? =
         noteDao.findNoteAt(bookId, chapterIndex, blockIndex)
 
     suspend fun saveNote(note: LineNoteEntity): Long = noteDao.upsertNote(note)
 
+    suspend fun saveAll(notes: List<LineNoteEntity>) {
+        if (notes.isNotEmpty()) {
+            noteDao.upsertAll(notes)
+        }
+    }
+
     suspend fun deleteById(id: Long) = noteDao.deleteNoteById(id)
+
+    suspend fun deleteNotesForBook(bookId: Long) = noteDao.deleteNotesForBook(bookId)
 }

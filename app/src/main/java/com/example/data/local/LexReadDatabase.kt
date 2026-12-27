@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [BookEntity::class, VocabEntity::class, LineNoteEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class LexReadDatabase : RoomDatabase() {
@@ -58,6 +58,19 @@ abstract class LexReadDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE line_notes ADD COLUMN startOffset INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE line_notes ADD COLUMN endOffset INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE line_notes ADD COLUMN highlightColor TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE line_notes ADD COLUMN entryType TEXT NOT NULL DEFAULT 'NOTE'")
+                db.execSQL("ALTER TABLE line_notes ADD COLUMN customTag TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE line_notes ADD COLUMN anchorPrefix TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE line_notes ADD COLUMN anchorSuffix TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_line_notes_updatedAt ON line_notes (updatedAt)")
+            }
+        }
+
         fun getInstance(context: Context): LexReadDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -65,7 +78,7 @@ abstract class LexReadDatabase : RoomDatabase() {
                     LexReadDatabase::class.java,
                     "lexread_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }
